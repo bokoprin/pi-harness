@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import harness, { commandKey } from '../extensions/pi-harness.ts';
+
+function fixture() {
+  const handlers = new Map();
+  harness({ on: (name, fn) => handlers.set(name, fn) });
+  const ctx = { ui: { confirm: async () => true } };
+  return {
+    start: () => handlers.get('agent_start')({}),
+    call: (toolName, input = {}) => handlers.get('tool_call')({ toolName, input }, ctx),
+    result: (command, text, isError = false) => handlers.get('tool_result')({
+      toolName: 'bash', input: { command }, isError, content: [{ type: 'text', text }],
+    }),
+  };
+}
+
+const textOf = result => result.content[0].text;
+
+test('終了コード0でも Rust/Cargo の失敗を isError として返す', async () => {
+  const { result } = fixture();
+  const cases = [
+    'test result: FAILED. 1 passed; 1 failed',
+    'error[E0308]: mismatched types',
+    'error: could not compile `app` (lib) due to 1 previous error',
+    "thread 'main' panicked at src/lib.rs:1:1",
+    '/bin/bash: line 1: cargo: command not found',
+    'Command timed out after 600 seconds',
+  ];
+  for (const text of cases) {
+    const out = await result('cargo test 2>&1 | tail -50', text);
+    assert.equal(out.isError, true, text);
+    assert.match(textOf(out), /原因を確認してください/);
+  }
+});
+
+test('警告のみ・成功出力は失敗扱いにしない', async () => {
+  const { result } = fixture();
+  assert.equal(await result('cargo build', 'warning: unused import: `Stream`\ntest result: ok. 5 passed; 0 failed'), undefined);
+});
+
+test('末尾パイプ違いでも同一コマンドの同一失敗が3回続くと警告し、編集で解除する', async () => {
+  const { result } = fixture();
+  const fail = 'error[E0308]: mismatched types';
+  await result('cargo check 2>&1 | tail -50', fail);
+  await result('cargo check 2>&1 | tail -80', fail);
+  const third = await result('cargo check 2>&1 | grep error', fail);
+  assert.match(textOf(third), /HARNESS WARNING/);
+  const edited = await result("python3 - <<'EOF'\nprint(1)\nEOF", fail);
+  assert.doesNotMatch(edited?.content?.[0]?.text ?? '', /HARNESS WARNING/);
+  const after = await result('cargo check 2>&1 | tail -50', fail);
+  assert.doesNotMatch(textOf(after), /HARNESS WARNING/);
+});
+
+test('600秒タイムアウトには切り分けのヒントを付ける', async () => {
+  const { result } = fixture();
+  const out = await result('cargo test', 'Command timed out after 600 seconds', true);
+  assert.match(textOf(out), /HARNESS HINT/);
+});
+
+test('コマンドキーは表示用パイプを無視する', () => {
+  assert.equal(commandKey('cargo test 2>&1 | tail -50'), commandKey('cargo test 2>&1 | grep FAILED | head'));
+});
+
+test('grep・awk・cat などの閲覧コマンドは失敗文字列を表示しても失敗扱いにしない', async () => {
+  const { result } = fixture();
+  for (const command of ['grep "test result:" /tmp/t.txt', "awk '/FAILED/' /tmp/t.txt", 'cat /tmp/t.txt', 'git status --porcelain']) {
+    const out = await result(command, 'test result: FAILED. 3 passed; 3 failed\nerror[E0308]: x');
+    assert.ok(!out || out.isError !== true, command);
+  }
+});
+
+test('リダイレクトや終了コード表示が違っても同じ cargo test の同一失敗を停滞とみなす', async () => {
+  const { result } = fixture();
+  const fail = 'test result: FAILED. 3 passed; 3 failed';
+  await result('cargo test --workspace > /tmp/a.txt 2>&1; echo exit=$?', fail);
+  await result('cargo test --workspace 2>&1 | tail -30', fail);
+  const third = await result('cargo test --workspace > /tmp/b.txt 2>&1; echo "code=$?"', fail);
+  assert.match(textOf(third), /HARNESS WARNING/);
+});
+
+test('Node・Python・pytest・終了コード表示の失敗も検知し、成功は検知しない', async () => {
+  const { result } = fixture();
+  const failures = [
+    ['npm test 2>&1 | tail -50', 'ℹ tests 4\nℹ fail 2\nℹ cancelled 0'],
+    ['node --test', '✖ failing tests:\n'],
+    ['python3 -m unittest 2>&1 | tail -20', 'FAIL: test_clamp (test_stats.StatsTest)\n'],
+    ['python3 -m unittest', 'FAILED (failures=1, errors=1)'],
+    ['pytest -q', '=========== 2 failed, 3 passed in 0.1s ==========='],
+    ['cargo test > /tmp/t.txt 2>&1; echo exit=$?', 'exit=101'],
+  ];
+  for (const [command, text] of failures) {
+    const out = await result(command, text);
+    assert.equal(out?.isError, true, command + ' / ' + text);
+  }
+  for (const [command, text] of [
+    ['npm test', 'ℹ tests 4\nℹ pass 4\nℹ fail 0'],
+    ['python3 -m unittest', 'Ran 4 tests in 0.000s\n\nOK'],
+    ['cargo test > /tmp/t.txt 2>&1; echo exit=$?', 'exit=0'],
+  ]) assert.equal(await result(command, text), undefined, command);
+});
+
+test('write/edit で -1 や空の不正パスをブロックする', async () => {
+  const { call } = fixture();
+  const bad1 = await call('write', { path: '-1', content: 'x' });
+  assert.equal(bad1?.block, true);
+  const bad2 = await call('edit', { path: '   ', edits: [] });
+  assert.equal(bad2?.block, true);
+  assert.equal(await call('write', { path: 'crates/cli/src/main.rs', content: 'fn main() {}' }), undefined);
+});
+
+test('同一ファイルへの丸ごと write が3回連続すると差分編集を促すヒントを付ける', async () => {
+  const handlers = new Map();
+  harness({ on: (name, fn) => handlers.set(name, fn) });
+  const writeRes = path => handlers.get('tool_result')({
+    toolName: 'write', input: { path, content: 'fn main() {}' }, isError: false,
+    content: [{ type: 'text', text: `Successfully wrote to ${path}` }],
+  });
+  assert.equal(await writeRes('crates/core/tests/core_tests.rs'), undefined);
+  assert.equal(await writeRes('crates/core/tests/core_tests.rs'), undefined);
+  const third = await writeRes('crates/core/tests/core_tests.rs');
+  assert.match(textOf(third), /丸ごと write が 3 回目/);
+});
+
+test('編集を挟んでも同じエラーが3回解消されないと変更ファイル一覧付きヒントを出し、成功でリセットする', async () => {
+  const handlers = new Map();
+  harness({ on: (name, fn) => handlers.set(name, fn) });
+  const editRes = path => handlers.get('tool_result')({
+    toolName: 'edit', input: { path, edits: [] }, isError: false,
+    content: [{ type: 'text', text: 'ok' }],
+  });
+  const testErr = line => handlers.get('tool_result')({
+    toolName: 'bash', input: { command: 'cargo test --workspace' }, isError: true,
+    content: [{ type: 'text', text: `error[E0308]: mismatched types\n --> src/lib.rs:${line}:5` }],
+  });
+  await editRes('crates/core/tests/core_tests.rs');
+  await testErr(10);
+  await editRes('crates/cli/tests/cli_tests.rs');
+  await testErr(14);
+  await editRes('crates/core/tests/core_tests.rs');
+  const third = await testErr(18);
+  assert.match(textOf(third), /編集を挟んでも同じエラーが 3 回解消されていません/);
+  assert.match(textOf(third), /core_tests\.rs.*cli_tests\.rs/);
+  await handlers.get('tool_result')({
+    toolName: 'bash', input: { command: 'cargo test --workspace' }, isError: false,
+    content: [{ type: 'text', text: 'test result: ok. 10 passed; 0 failed' }],
+  });
+  assert.equal(await testErr(20), undefined);
+});

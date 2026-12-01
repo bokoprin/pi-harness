@@ -1,0 +1,14 @@
+{
+  "name": "pi-harness",
+  "version": "0.1.0",
+  "description": "Generic safety and failure-detection harness extension for Pi coding agent",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/pi-harness.ts"
+    ]
+  }
+}
