@@ -61,3 +61,13 @@ pi --extension /mnt/c/shinsuke/app/pi-harness/extensions/pi-harness.ts
 ```bash
 npm test
 ```
+
+## 独立コンテキストの完了前自動レビュー (`pi-reviewer.ts`)
+
+まとまった実装変更（変更ファイル 2 件以上、または差分 30 行以上）の完了直前に、`agent_before_settle` フックから別プロセスの独立コンテキストで「元の依頼＋`git diff`＋直近の検証出力」を検品します。重大な抜け漏れがあれば最大 2 回まで自動で修正へ差し戻します。
+
+```bash
+ln -sfn /mnt/c/shinsuke/app/pi-harness/extensions/pi-reviewer.ts ~/.pi/agent/extensions/pi-reviewer.ts
+```
+
+無効化したい場合はシンボリックリンクを削除するか、`PI_REVIEWER_DISABLE=1` を指定してください。
