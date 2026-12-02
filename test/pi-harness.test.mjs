@@ -147,3 +147,25 @@ test('編集を挟んでも同じエラーが3回解消されないと変更フ�
   });
   assert.equal(await testErr(20), undefined);
 });
+
+test('パス中の .cargo や export PATH では検証コマンドと誤判定しない', async () => {
+  const { result } = fixture();
+  const out = await result('cd ~/.cargo/registry/src/egui/src && grep -n foo bar', 'grep: bar: No such file or directory');
+  assert.ok(!out || out.isError !== true);
+  const out2 = await result('export PATH=$HOME/.cargo/bin:$PATH && ls /nonexistent', 'ls: cannot access: No such file or directory');
+  assert.ok(!out2 || out2.isError !== true);
+});
+
+test('テスト成功時に出力内の error: 文字列があっても失敗扱いにしない', async () => {
+  const { result } = fixture();
+  const text = 'error: unrecognized arguments for serve: --bogus\ntest result: ok. 5 passed; 0 failed; 0 ignored';
+  assert.equal(await result('cargo test --workspace', text), undefined);
+});
+
+test('venv の python.exe -m pytest やラッパー付き cargo は検証コマンドとして失敗を検知する', async () => {
+  const { result } = fixture();
+  const a = await result('cd /mnt/c/app && ./.venv2/Scripts/python.exe -m pytest -q 2>&1 | tail -5', 'FAILED tests/a.py::test_x - assert 1 == 2');
+  assert.equal(a?.isError, true);
+  const b = await result("cd /mnt/c/app/rust && export CARGO_HOME='C:\\Users\\x\\.cargo' && timeout 900 cargo test", 'error[E0308]: mismatched types');
+  assert.equal(b?.isError, true);
+});

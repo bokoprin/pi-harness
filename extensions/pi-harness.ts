@@ -28,12 +28,12 @@ const ERROR_LINE_RE = new RegExp([
 const DISPLAY_PIPE_RE = /\s*\|\s*(?:tail|head|grep|rg|sed|awk|tee|cat|wc)\b[^|]*$/;
 const REDIRECT_RE = /\s*(?:\d?>>?\s*\S+|2>&1)/g;
 const ECHO_TAIL_RE = /\s*;\s*echo\b.*$/;
-const VERIFY_RE = new RegExp([
-  String.raw`\b(?:cargo|rustc|npm|npx|pnpm|yarn|pytest|gradlew?|mvn|make|cmake|ctest|dotnet|adb|tsc|vitest|jest)\b`,
-  String.raw`\bgo\s+(?:test|build|vet)\b`,
-  String.raw`\bnode\s+--test\b`,
-  String.raw`\bpython[23]?\s+-m\s+(?:unittest|pytest)\b`,
-].join('|'));
+const SIMPLE_VERIFY = new Set([
+  'cargo', 'rustc', 'npm', 'npx', 'pnpm', 'yarn', 'pytest', 'gradle', 'gradlew',
+  'mvn', 'make', 'cmake', 'ctest', 'dotnet', 'adb', 'tsc', 'vitest', 'jest',
+]);
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/;
+const WRAPPER_RE = /^(?:timeout(?:\s+-[a-zA-Z]\s+\S+|\s+--\S+)*\s+\d+\S*|time|env|sudo)\s+/;
 const FILE_EDIT_RE = /\b(?:sed\s+-i|python[23]?\s+-|cat\s+>|tee\s+)/;
 
 export function commandKey(command: string): string {
@@ -43,8 +43,32 @@ export function commandKey(command: string): string {
   return key.replace(/\s+/g, ' ').trim().slice(0, 180);
 }
 
+function segmentIsVerify(segment: string): boolean {
+  let rest = segment.trim().replace(/^\(+\s*/, '');
+  for (let i = 0; i < 12; i++) {
+    const before = rest;
+    rest = rest.replace(ENV_ASSIGN_RE, '').replace(WRAPPER_RE, '');
+    if (rest === before) break;
+  }
+  const m = rest.match(/^("[^"]*"|'[^']*'|\S+)\s*(.*)$/s);
+  if (!m) return false;
+  const first = m[1].replace(/^["']|["']$/g, '');
+  const args = m[2] ?? '';
+  const base = (first.split(/[\\/]/).pop() ?? '').replace(/\.exe$/i, '');
+  if (SIMPLE_VERIFY.has(base)) return true;
+  if (base === 'go') return /^(?:test|build|vet)\b/.test(args);
+  if (base === 'node') return /(?:^|\s)--test\b/.test(args);
+  if (/^python[23]?$/.test(base)) return /-m\s+(?:unittest|pytest)\b/.test(args);
+  return false;
+}
+
 export function isVerifyCommand(command: string): boolean {
-  return VERIFY_RE.test(command);
+  return command.split(/&&|\|\||;|\n|\|/).some(segmentIsVerify);
+}
+
+export function isPassingTestOutput(raw: string): boolean {
+  return /\btest result: ok\.\s*\d+\s+passed;\s*0\s+failed\b/i.test(raw)
+    && !/\btest result: FAILED\b|\bcould not compile\b|\bpanicked at\b|error\[E\d+\]:/i.test(raw);
 }
 
 export function isFileEditBash(command: string): boolean {
@@ -155,7 +179,7 @@ export default function (pi: any) {
 
     const errorHits = raw ? extractErrorLines(raw) : [];
     const effectiveError = Boolean(event.isError) || errorHits.length > 0;
-    const hiddenFailure = !event.isError && errorHits.length > 0 && isVerifyCommand(command);
+    const hiddenFailure = !event.isError && errorHits.length > 0 && isVerifyCommand(command) && !isPassingTestOutput(raw);
 
     if (editing) {
       reset();
