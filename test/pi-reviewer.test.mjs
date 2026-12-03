@@ -84,3 +84,32 @@ test('verdict=pass や壊れた JSON・タイムアウトでも結果ログを�
   assert.equal(p3?.entries[0].data.status, 'timeout');
   assert.equal(parseReviewVerdict('broken'), null);
 });
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { collectGitContext, getHeadCommit } from '../extensions/pi-reviewer.ts';
+
+test('作業途中で git commit されても startCommit..HEAD から差分を取得できる', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-rev-git-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+  git('init', '-b', 'main');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(dir, 'a.txt'), '1\n');
+  writeFileSync(join(dir, 'b.txt'), '1\n');
+  git('add', '-A');
+  git('commit', '-m', 'init');
+  const startCommit = getHeadCommit(dir);
+
+  writeFileSync(join(dir, 'a.txt'), '2\n');
+  writeFileSync(join(dir, 'b.txt'), '2\n');
+  git('add', '-A');
+  git('commit', '-m', 'work');
+
+  const res = collectGitContext(dir, startCommit);
+  assert.equal(res.changedFiles, 2);
+  assert.match(res.diff, /\+2/);
+});

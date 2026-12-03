@@ -2,10 +2,7 @@
 // Runs a fresh-context review before settling when substantial changes were made,
 // and requests one continuation with blocking issues if requirements or tests are incomplete.
 
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
+import { execFileSync, spawn } from 'node:child_process';
 
 const MAX_REVIEWS = 2;
 const MAX_DIFF_CHARS = 16_000;
@@ -55,19 +52,47 @@ export function shouldTriggerReview(stats: {
   return stats.changedFiles >= 2 || stats.changedLines >= 30 || stats.touchedCount >= 2;
 }
 
-function collectGitContext(cwd: string) {
+function sumNumstat(numstat: string): number {
+  let total = 0;
+  for (const line of numstat.split(/\r?\n/)) {
+    const [a, d] = line.split('\t');
+    const add = Number.parseInt(a, 10);
+    const del = Number.parseInt(d, 10);
+    if (Number.isFinite(add)) total += add;
+    if (Number.isFinite(del)) total += del;
+  }
+  return total;
+}
+
+export function getHeadCommit(cwd: string): string {
   try {
-    const status = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
-    const numstat = execFileSync('git', ['diff', '--numstat'], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
-    const diff = execFileSync('git', ['diff'], { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
-    const changedFiles = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
-    let changedLines = 0;
-    for (const line of numstat.split(/\r?\n/)) {
-      const [a, d] = line.split('\t');
-      const add = Number.parseInt(a, 10);
-      const del = Number.parseInt(d, 10);
-      if (Number.isFinite(add)) changedLines += add;
-      if (Number.isFinite(del)) changedLines += del;
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', timeout: 3000 }).trim();
+  } catch {
+    return '';
+  }
+}
+
+export function collectGitContext(cwd: string, startCommit = '') {
+  try {
+    let status = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
+    let numstat = execFileSync('git', ['diff', '--numstat'], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
+    let diff = execFileSync('git', ['diff'], { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
+    let changedFiles = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
+    let changedLines = sumNumstat(numstat);
+    if ((changedFiles === 0 || !diff.trim()) && startCommit) {
+      const head = getHeadCommit(cwd);
+      if (head && head !== startCommit) {
+        const range = `${startCommit}..HEAD`;
+        const cStatus = execFileSync('git', ['diff', '--name-status', range], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
+        const cNumstat = execFileSync('git', ['diff', '--numstat', range], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
+        const cDiff = execFileSync('git', ['diff', range], { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
+        if (cStatus) {
+          status = status ? `${status}\n${cStatus}` : cStatus;
+          changedFiles = Math.max(changedFiles, cStatus.split(/\r?\n/).filter(Boolean).length);
+          changedLines = Math.max(changedLines, sumNumstat(cNumstat));
+          diff = diff.trim() ? `${diff}\n${cDiff}` : cDiff;
+        }
+      }
     }
     return { status, diff: diff.slice(0, MAX_DIFF_CHARS), changedFiles, changedLines };
   } catch {
@@ -105,28 +130,50 @@ async function defaultReviewRunner(prompt: string, ctx: any): Promise<string | n
     REVIEW_SYSTEM_PROMPT,
     prompt,
   ];
-  try {
-    const { stdout } = await execFileAsync(process.execPath, args, {
+  return new Promise(resolve => {
+    let stdout = '';
+    let settled = false;
+    const child = spawn(process.execPath, args, {
       cwd: ctx?.cwd || process.cwd(),
-      timeout: REVIEW_TIMEOUT_MS,
-      maxBuffer: 2 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return stdout;
-  } catch {
-    return null;
-  }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGTERM');
+      resolve(null);
+    }, REVIEW_TIMEOUT_MS);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      if (stdout.length < 2 * 1024 * 1024) stdout += chunk;
+    });
+    child.on('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(code === 0 ? stdout : null);
+    });
+  });
 }
 
 export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, getGit = collectGitContext) {
   return function reviewerExtension(pi: any) {
     let originalPrompt = '';
+    let startCommit = '';
     const touchedFiles = new Set<string>();
     let lastVerifySummary = '';
     let reviewCount = 0;
 
-    pi.on('before_agent_start', async (event: any) => {
+    pi.on('before_agent_start', async (event: any, ctx: any) => {
       if (event?.messageType === 'user') {
         originalPrompt = String(event.prompt ?? '').slice(0, 3000);
+        startCommit = getHeadCommit(ctx?.cwd || process.cwd());
         touchedFiles.clear();
         lastVerifySummary = '';
         reviewCount = 0;
@@ -152,7 +199,7 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
       if (!originalPrompt || reviewCount >= MAX_REVIEWS) return;
 
       const cwd = ctx?.cwd || process.cwd();
-      const git = getGit(cwd);
+      const git = getGit(cwd, startCommit);
       if (!shouldTriggerReview({
         changedFiles: git.changedFiles,
         changedLines: git.changedLines,
