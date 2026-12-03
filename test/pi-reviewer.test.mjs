@@ -39,8 +39,10 @@ test('verdict=fail なら continue:true で差し戻し、上限2回で停止す
 
   const r1 = await f.beforeSettle([]);
   assert.equal(r1?.continue, true);
-  assert.equal(r1.entries[0].customType, 'independent-review');
-  assert.match(r1.entries[0].content, /main\.rs/);
+  assert.equal(r1.entries[0].customType, 'independent-review-log');
+  assert.equal(r1.entries[0].data.status, 'fail');
+  assert.equal(r1.entries[1].customType, 'independent-review');
+  assert.match(r1.entries[1].content, /main\.rs/);
 
   await f.startCustom();
   const r2 = await f.beforeSettle([]);
@@ -52,19 +54,33 @@ test('verdict=fail なら continue:true で差し戻し、上限2回で停止す
   assert.equal(calls, 2);
 });
 
-test('verdict=pass や壊れた JSON ではそのまま完了する', async () => {
+test('verdict=pass や壊れた JSON・タイムアウトでも結果ログを残して完了する', async () => {
   const f1 = fixture(
     async () => '```json\n{"verdict":"pass","blocking_issues":[],"non_blocking_issues":["nit"]}\n```',
     () => ({ status: 'M a.ts\nM b.ts', diff: '+x', changedFiles: 2, changedLines: 5 }),
   );
   await f1.startUser('修正して');
-  assert.equal(await f1.beforeSettle([]), undefined);
+  const p1 = await f1.beforeSettle([]);
+  assert.equal(p1?.continue, undefined);
+  assert.equal(p1?.entries[0].customType, 'independent-review-log');
+  assert.equal(p1?.entries[0].data.status, 'pass');
 
   const f2 = fixture(
     async () => 'not-json',
     () => ({ status: 'M a.ts\nM b.ts', diff: '+x', changedFiles: 2, changedLines: 5 }),
   );
   await f2.startUser('修正して');
-  assert.equal(await f2.beforeSettle([]), undefined);
+  const p2 = await f2.beforeSettle([]);
+  assert.equal(p2?.continue, undefined);
+  assert.equal(p2?.entries[0].data.status, 'parse_error');
+
+  const f3 = fixture(
+    async () => null,
+    () => ({ status: 'M a.ts\nM b.ts', diff: '+x', changedFiles: 2, changedLines: 5 }),
+  );
+  await f3.startUser('修正して');
+  const p3 = await f3.beforeSettle([]);
+  assert.equal(p3?.continue, undefined);
+  assert.equal(p3?.entries[0].data.status, 'timeout');
   assert.equal(parseReviewVerdict('broken'), null);
 });

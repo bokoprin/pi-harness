@@ -169,3 +169,18 @@ test('venv の python.exe -m pytest やラッパー付き cargo は検証コマ�
   const b = await result("cd /mnt/c/app/rust && export CARGO_HOME='C:\\Users\\x\\.cargo' && timeout 900 cargo test", 'error[E0308]: mismatched types');
   assert.equal(b?.isError, true);
 });
+
+test('timeout 指定コマンドがパイプ越しにサイレント打ち切りされたら isError:true にする', async () => {
+  const handlers = new Map();
+  harness({ on: (name, fn) => handlers.set(name, fn) });
+  const runBash = (command, text, durationMs) => handlers.get('tool_result')({
+    toolName: 'bash', input: { command }, isError: false, durationMs,
+    content: [{ type: 'text', text }],
+  });
+  const hung = await runBash('timeout 580 cargo test word:: 2>&1 | grep -E "FAILED"', '(no output)', 585_000);
+  assert.equal(hung?.isError, true);
+  assert.match(textOf(hung), /timeout 580秒で途中打ち切り/);
+
+  assert.equal(await runBash('timeout 580 cargo test word:: 2>&1 | tail -5', 'ok', 5_000), undefined);
+  assert.equal(await runBash('timeout 580 cargo test word::', 'test result: ok. 5 passed; 0 failed', 580_000), undefined);
+});

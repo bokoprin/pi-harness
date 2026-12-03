@@ -176,16 +176,36 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
         lastVerifySummary || '(no verification command recorded)',
       ].join('\n');
 
+      const startedAt = Date.now();
       const raw = await runReview(reviewInput, ctx);
-      if (!raw) return;
-      const parsed = parseReviewVerdict(raw);
-      if (!parsed) return;
+      const elapsedMs = Date.now() - startedAt;
+      const parsed = raw ? parseReviewVerdict(raw) : null;
+      const status = !raw
+        ? 'timeout'
+        : !parsed
+          ? 'parse_error'
+          : parsed.verdict === 'fail' && parsed.blocking_issues.length > 0
+            ? 'fail'
+            : 'pass';
 
-      reviewCount++;
-      if (parsed.verdict === 'fail' && parsed.blocking_issues.length > 0) {
+      const logEntry = {
+        type: 'custom',
+        customType: 'independent-review-log',
+        data: {
+          status,
+          elapsedMs,
+          changedFiles: git.changedFiles,
+          changedLines: git.changedLines,
+          blockingCount: parsed?.blocking_issues.length ?? 0,
+        },
+      };
+      const baseEntries = [...(Array.isArray(event?.entries) ? event.entries : []), logEntry];
+
+      if (status === 'fail' && parsed) {
+        reviewCount++;
         return {
           entries: [
-            ...(Array.isArray(event?.entries) ? event.entries : []),
+            ...baseEntries,
             {
               type: 'custom_message',
               customType: 'independent-review',
@@ -199,6 +219,7 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
           continue: true,
         };
       }
+      return { entries: baseEntries };
     });
   };
 }

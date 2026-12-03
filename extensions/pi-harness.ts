@@ -71,6 +71,14 @@ export function isPassingTestOutput(raw: string): boolean {
     && !/\btest result: FAILED\b|\bcould not compile\b|\bpanicked at\b|error\[E\d+\]:/i.test(raw);
 }
 
+export function extractTimeoutSeconds(command: string): number | null {
+  const m = command.match(/\btimeout(?:\s+-[a-zA-Z]\s+\S+|\s+--\S+)*\s+(\d+)([sm])?\b/);
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return m[2] === 'm' ? n * 60 : n;
+}
+
 export function isFileEditBash(command: string): boolean {
   return FILE_EDIT_RE.test(command);
 }
@@ -100,6 +108,7 @@ export default function (pi: any) {
   let stallCount = 0;
   const touchedFiles = new Set<string>();
   const writeCounts = new Map<string, number>();
+  const callStarts = new Map<string, number>();
   let lastErrKey = '';
   let sameErrCount = 0;
 
@@ -113,6 +122,7 @@ export default function (pi: any) {
     reset();
     touchedFiles.clear();
     writeCounts.clear();
+    callStarts.clear();
     lastErrKey = '';
     sameErrCount = 0;
   });
@@ -137,6 +147,7 @@ export default function (pi: any) {
       return;
     }
     const cmdKey = commandKey(command);
+    callStarts.set(String(event.toolCallId || cmdKey), Date.now());
     if (stallCount >= 5 && cmdKey === lastCmd && ctx?.ui?.confirm) {
       const allowed = await ctx.ui.confirm(
         'ハーネス: 同一結果の反復を検出しました',
@@ -176,9 +187,26 @@ export default function (pi: any) {
     const command = String(event.input?.command ?? '');
     const editing = isFileEditBash(command);
     const cmdKey = commandKey(command);
+    const startKey = String(event.toolCallId || cmdKey);
+    const startedAt = callStarts.get(startKey);
+    callStarts.delete(startKey);
+    const elapsedSec = Number.isFinite(event.durationMs)
+      ? event.durationMs / 1000
+      : startedAt !== undefined
+        ? (Date.now() - startedAt) / 1000
+        : null;
+    const timeoutSec = extractTimeoutSeconds(command);
+    const silentTimeout =
+      !event.isError &&
+      isVerifyCommand(command) &&
+      timeoutSec !== null &&
+      timeoutSec >= 5 &&
+      elapsedSec !== null &&
+      elapsedSec >= timeoutSec - 2 &&
+      !isPassingTestOutput(raw);
 
     const errorHits = raw ? extractErrorLines(raw) : [];
-    const effectiveError = Boolean(event.isError) || errorHits.length > 0;
+    const effectiveError = Boolean(event.isError) || errorHits.length > 0 || silentTimeout;
     const hiddenFailure = !event.isError && errorHits.length > 0 && isVerifyCommand(command) && !isPassingTestOutput(raw);
 
     if (editing) {
@@ -194,11 +222,17 @@ export default function (pi: any) {
       }
     }
 
-    if (!raw) return;
+    if (!raw && !silentTimeout) return;
 
     const prefixes: string[] = [];
     const suffixes: string[] = [];
     let body = raw;
+
+    if (silentTimeout) {
+      prefixes.push(
+        `[HARNESS: timeout ${timeoutSec}秒で途中打ち切りされた可能性が高いです（パイプにより終了コード 124 が 0 になっています）。対象テストを絞るか実行条件を見直してください]`,
+      );
+    }
 
     if (hiddenFailure) {
       prefixes.push(
@@ -251,12 +285,12 @@ export default function (pi: any) {
       }
     }
 
-    if (!hiddenFailure && !prefixes.length && !suffixes.length && body === raw) return;
+    if (!hiddenFailure && !silentTimeout && !prefixes.length && !suffixes.length && body === raw) return;
 
     const combined = [...prefixes, body, ...suffixes].filter(Boolean).join('\n\n');
     return {
       content: [{ type: 'text', text: combined }],
-      ...(hiddenFailure ? { isError: true } : {}),
+      ...(hiddenFailure || silentTimeout ? { isError: true } : {}),
     };
   });
 }
