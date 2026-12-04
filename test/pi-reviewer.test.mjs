@@ -86,10 +86,10 @@ test('verdict=pass や壊れた JSON・タイムアウトでも結果ログを�
 });
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { collectGitContext, getHeadCommit } from '../extensions/pi-reviewer.ts';
+import { collectGitContext, collectRelatedUnchangedFiles, getHeadCommit } from '../extensions/pi-reviewer.ts';
 
 test('作業途中で git commit されても startCommit..HEAD から差分を取得できる', t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-rev-git-'));
@@ -112,4 +112,45 @@ test('作業途中で git commit されても startCommit..HEAD から差分を�
   const res = collectGitContext(dir, startCommit);
   assert.equal(res.changedFiles, 2);
   assert.match(res.diff, /\+2/);
+});
+
+
+test('collectRelatedUnchangedFiles は変更ファイルと同名・類似の未変更ファイルを返す', () => {
+  const all = [
+    'src/adapter/aws-lambda/handler.ts',
+    'adapters/aws-lambda/src/handler.ts',
+    'src/adapter/lambda-edge/handler.ts',
+  ];
+  const res = collectRelatedUnchangedFiles('/tmp/unused', ' M src/adapter/aws-lambda/handler.ts', new Set(), all);
+  assert.deepEqual(res, ['adapters/aws-lambda/src/handler.ts', 'src/adapter/lambda-edge/handler.ts']);
+});
+
+test('agent_before_settle は未変更の類似ファイルをレビュアー入力に含める', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-rev-sib-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'src/adapter/aws-lambda'), { recursive: true });
+  mkdirSync(join(dir, 'adapters/aws-lambda/src'), { recursive: true });
+  writeFileSync(join(dir, 'src/adapter/aws-lambda/handler.ts'), '1\n');
+  writeFileSync(join(dir, 'adapters/aws-lambda/src/handler.ts'), '1\n');
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+  git('init', '-b', 'main');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  git('add', '-A');
+  git('commit', '-m', 'init');
+
+  let capturedPrompt = '';
+  const handlers = new Map();
+  const ext = createReviewer(
+    async prompt => {
+      capturedPrompt = prompt;
+      return '{"verdict":"pass","blocking_issues":[],"non_blocking_issues":[]}';
+    },
+    () => ({ status: ' M src/adapter/aws-lambda/handler.ts', diff: '+2', changedFiles: 2, changedLines: 10 }),
+  );
+  ext({ on: (name, fn) => handlers.set(name, fn) });
+  await handlers.get('before_agent_start')({ messageType: 'user', prompt: 'fix' }, { cwd: dir });
+  await handlers.get('agent_before_settle')({ entries: [] }, { cwd: dir });
+  assert.match(capturedPrompt, /# Potentially Related Unchanged Files/);
+  assert.match(capturedPrompt, /adapters\/aws-lambda\/src\/handler\.ts/);
 });

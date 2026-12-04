@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import harness, { commandKey } from '../extensions/pi-harness.ts';
+import harness, { buildRepoOverview, commandKey, findSiblingFiles } from '../extensions/pi-harness.ts';
 
 function fixture() {
   const handlers = new Map();
@@ -183,4 +187,88 @@ test('timeout 指定コマンドがパイプ越しにサイレント打ち切り
 
   assert.equal(await runBash('timeout 580 cargo test word:: 2>&1 | tail -5', 'ok', 5_000), undefined);
   assert.equal(await runBash('timeout 580 cargo test word::', 'test result: ok. 5 passed; 0 failed', 580_000), undefined);
+});
+
+
+test('buildRepoOverview は深さ2階層のファイル集計とワークスペース情報を返す', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-ov-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'pnpm-workspace.yaml'), "packages:\n  - 'adapters/*'\n");
+  const ov = buildRepoOverview(dir, [
+    'package.json',
+    'src/adapter/aws-lambda/handler.ts',
+    'src/adapter/lambda-edge/handler.ts',
+    'adapters/aws-lambda/src/handler.ts',
+  ]);
+  assert.match(ov, /\[HARNESS REPO OVERVIEW\] \(4 tracked files\)/);
+  assert.match(ov, /src\/adapter\/ \(2 files\)/);
+  assert.match(ov, /adapters\/aws-lambda\/ \(1 file\)/);
+  assert.match(ov, /pnpm-workspace:/);
+  assert.equal(buildRepoOverview(dir, []), '');
+});
+
+test('findSiblingFiles は同名・類似パスの未変更実装ファイルを優先し、テストや汎用名は抑える', () => {
+  const all = [
+    'src/adapter/aws-lambda/handler.ts',
+    'src/adapter/aws-lambda/handler.test.ts',
+    'adapters/aws-lambda/src/handler.ts',
+    'src/adapter/lambda-edge/handler.ts',
+    'adapters/lambda-edge/src/handler.ts',
+    'src/adapter/aws-lambda/index.ts',
+    'adapters/aws-lambda/src/index.ts',
+    'src/other/index.ts',
+  ];
+  const sibs = findSiblingFiles('src/adapter/aws-lambda/handler.ts', all, new Set(['src/adapter/aws-lambda/handler.ts']));
+  assert.equal(sibs[0], 'adapters/aws-lambda/src/handler.ts');
+  assert.ok(sibs.includes('src/adapter/lambda-edge/handler.ts'));
+  assert.ok(sibs.includes('adapters/lambda-edge/src/handler.ts'));
+  assert.ok(!sibs.some(f => f.endsWith('.test.ts')));
+
+  const generic = findSiblingFiles('src/adapter/aws-lambda/index.ts', all, new Set());
+  assert.deepEqual(generic, ['adapters/aws-lambda/src/index.ts']);
+  assert.deepEqual(findSiblingFiles('src/adapter/aws-lambda/handler.test.ts', all, new Set()), []);
+});
+
+test('before_agent_start は初回のみ目次を注入し、edit 時に類似未変更ファイルを 1 回通知する', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-sib-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'src/adapter/aws-lambda'), { recursive: true });
+  mkdirSync(join(dir, 'adapters/aws-lambda/src'), { recursive: true });
+  writeFileSync(join(dir, 'src/adapter/aws-lambda/handler.ts'), 'export const a = 1;\n');
+  writeFileSync(join(dir, 'adapters/aws-lambda/src/handler.ts'), 'export const a = 1;\n');
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+  git('init', '-b', 'main');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  git('add', '-A');
+  git('commit', '-m', 'init');
+
+  const handlers = new Map();
+  harness({ on: (name, fn) => handlers.set(name, fn) });
+  const ctx = { cwd: dir, ui: { confirm: async () => true } };
+
+  const first = await handlers.get('before_agent_start')({ messageType: 'user', prompt: 'fix' }, ctx);
+  assert.equal(first?.message?.customType, 'repo-overview');
+  assert.equal(first?.message?.display, false);
+  assert.match(first?.message?.content, /HARNESS REPO OVERVIEW/);
+
+  const second = await handlers.get('before_agent_start')({ messageType: 'user', prompt: 'follow up' }, ctx);
+  assert.equal(second, undefined);
+
+  const edit1 = await handlers.get('tool_result')({
+    toolName: 'edit',
+    input: { path: 'src/adapter/aws-lambda/handler.ts' },
+    isError: false,
+    content: [{ type: 'text', text: 'Edited' }],
+  }, ctx);
+  assert.match(textOf(edit1), /adapters\/aws-lambda\/src\/handler\.ts/);
+
+  // 2回目の編集では同じ類似ファイルを重複通知しない
+  const edit2 = await handlers.get('tool_result')({
+    toolName: 'edit',
+    input: { path: 'src/adapter/aws-lambda/handler.ts' },
+    isError: false,
+    content: [{ type: 'text', text: 'Edited again' }],
+  }, ctx);
+  assert.equal(edit2, undefined);
 });

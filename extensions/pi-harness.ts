@@ -2,6 +2,11 @@
 // 1) Stall-only loop brake (only triggers when the same command keeps producing the same outcome)
 // 2) Hidden error detection when bash exits 0 (e.g. `cargo test | tail`): the result is flagged isError
 // 3) Output trimming for huge logs to protect the context window
+// 4) Lightweight repo overview on first prompt + sibling file hints on write/edit
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const MAX_OUTPUT_CHARS = 12_000;
 const ERROR_LINE_RE = new RegExp([
@@ -102,6 +107,128 @@ function extractErrorLines(text: string): string[] {
   return hits;
 }
 
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|fixtures?)\/|(?:\.(?:test|spec)\.[^/]+)$/i;
+const GENERIC_BASENAMES = new Set([
+  'index.ts', 'index.tsx', 'index.js', 'index.mjs', 'index.cjs',
+  'mod.rs', 'lib.rs', 'main.rs', 'types.ts', 'utils.ts', 'constants.ts',
+  'package.json', 'cargo.toml', 'readme.md', 'tsconfig.json',
+]);
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+}
+
+export function listRepoFiles(cwd: string): string[] {
+  try {
+    const out = execFileSync('git', ['ls-files'], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 3000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function buildRepoOverview(cwd: string, files?: string[]): string {
+  const all = files ?? listRepoFiles(cwd);
+  if (all.length === 0) return '';
+
+  const counts = new Map<string, number>();
+  for (const raw of all) {
+    const rel = normalizeRelPath(raw);
+    const parts = rel.split('/');
+    let bucket: string;
+    if (parts.length <= 1) bucket = './';
+    else if (parts.length === 2) bucket = `${parts[0]}/`;
+    else bucket = `${parts[0]}/${parts[1]}/`;
+    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+  }
+
+  const dirs = [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(0, 35)
+    .map(([dir, n]) => `  ${dir} (${n} ${n === 1 ? 'file' : 'files'})`);
+
+  const wsLines: string[] = [];
+  const cargoPath = join(cwd, 'Cargo.toml');
+  if (existsSync(cargoPath)) {
+    try {
+      const cargo = readFileSync(cargoPath, 'utf8');
+      const idx = cargo.indexOf('[workspace]');
+      if (idx >= 0) {
+        const snippet = cargo.slice(idx).split(/\r?\n/).slice(0, 8).map(l => l.trimEnd()).filter(Boolean);
+        if (snippet.length) wsLines.push(`Cargo workspace: ${snippet.join(' | ')}`);
+      }
+    } catch {}
+  }
+  const pnpmWsPath = join(cwd, 'pnpm-workspace.yaml');
+  if (existsSync(pnpmWsPath)) {
+    try {
+      const snippet = readFileSync(pnpmWsPath, 'utf8').split(/\r?\n/).slice(0, 8).map(l => l.trim()).filter(Boolean);
+      if (snippet.length) wsLines.push(`pnpm-workspace: ${snippet.join(' | ')}`);
+    } catch {}
+  }
+  const pkgPath = join(cwd, 'package.json');
+  if (existsSync(pkgPath) && wsLines.length === 0) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (pkg?.workspaces) {
+        wsLines.push(`package.json workspaces: ${JSON.stringify(pkg.workspaces).slice(0, 160)}`);
+      }
+    } catch {}
+  }
+
+  return [
+    `[HARNESS REPO OVERVIEW] (${all.length} tracked files)`,
+    ...dirs,
+    ...(wsLines.length ? ['Workspace:', ...wsLines.map(l => `  ${l}`)] : []),
+    'Note: Check whether similar modules or parallel implementations exist across other directories or workspace packages before editing.',
+  ].join('\n');
+}
+
+export function findSiblingFiles(
+  targetPath: string,
+  allFiles: string[],
+  alreadyTouched: Set<string>,
+  limit = 8,
+): string[] {
+  const normTarget = normalizeRelPath(targetPath);
+  if (!normTarget || TEST_FILE_RE.test(normTarget)) return [];
+
+  const parts = normTarget.split('/');
+  const base = parts[parts.length - 1] ?? '';
+  if (!base) return [];
+  const parent = parts.length >= 2 ? parts[parts.length - 2] : '';
+  const grandParent = parts.length >= 3 ? parts[parts.length - 3] : '';
+  const isGeneric = GENERIC_BASENAMES.has(base.toLowerCase());
+  if (isGeneric && !parent) return [];
+
+  const touchedNorm = new Set([...alreadyTouched].map(normalizeRelPath));
+  const scored: Array<{ file: string; score: number }> = [];
+
+  for (const raw of allFiles) {
+    const f = normalizeRelPath(raw);
+    if (!f || f === normTarget || touchedNorm.has(f) || TEST_FILE_RE.test(f)) continue;
+    const fParts = f.split('/');
+    const fBase = fParts[fParts.length - 1] ?? '';
+    if (fBase !== base) continue;
+
+    const fDirs = fParts.slice(0, -1);
+    const matchesParent = parent && fDirs.includes(parent);
+    const matchesGrand = grandParent && fDirs.includes(grandParent);
+    if (isGeneric && !matchesParent) continue;
+
+    const score = (matchesParent ? 2 : 0) + (matchesGrand ? 1 : 0);
+    scored.push({ file: f, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
+  return scored.slice(0, limit).map(x => x.file);
+}
+
 export default function (pi: any) {
   let lastCmd = '';
   let lastOutcomeSig = '';
@@ -111,12 +238,32 @@ export default function (pi: any) {
   const callStarts = new Map<string, number>();
   let lastErrKey = '';
   let sameErrCount = 0;
+  let overviewInjected = false;
+  let cachedRepoFiles: string[] | null = null;
+  const notifiedSiblings = new Set<string>();
 
   const reset = () => {
     lastCmd = '';
     lastOutcomeSig = '';
     stallCount = 0;
   };
+
+  pi.on('before_agent_start', async (event: any, ctx: any) => {
+    if (process.env.PI_HARNESS_NO_OVERVIEW === '1') return;
+    if (event?.messageType !== 'user' || overviewInjected) return;
+    const cwd = ctx?.cwd || process.cwd();
+    cachedRepoFiles = listRepoFiles(cwd);
+    const overview = buildRepoOverview(cwd, cachedRepoFiles);
+    if (!overview) return;
+    overviewInjected = true;
+    return {
+      message: {
+        customType: 'repo-overview',
+        content: overview,
+        display: false,
+      },
+    };
+  });
 
   pi.on('agent_start', async () => {
     reset();
@@ -163,22 +310,43 @@ export default function (pi: any) {
     }
   });
 
-  pi.on('tool_result', async (event: any) => {
+  pi.on('tool_result', async (event: any, ctx: any) => {
     if (event.toolName === 'write' || event.toolName === 'edit') {
       if (event.isError) return;
       reset();
       const targetPath = String(event.input?.path ?? '').trim();
       if (targetPath) touchedFiles.add(targetPath);
+
+      const hints: string[] = [];
       if (event.toolName === 'write' && targetPath) {
         const count = (writeCounts.get(targetPath) ?? 0) + 1;
         writeCounts.set(targetPath, count);
         if (count >= 3) {
-          const rawWrite = extractText(event.content);
-          const hint = `[HARNESS HINT: ${targetPath} への丸ごと write が ${count} 回目です。構文崩れや別ファイルの取り違えを防ぐため、該当行を read して edit で差分修正するか、変更対象ファイルが合っているか確認してください。]`;
-          return {
-            content: [{ type: 'text', text: rawWrite ? `${rawWrite}\n\n${hint}` : hint }],
-          };
+          hints.push(
+            `[HARNESS HINT: ${targetPath} への丸ごと write が ${count} 回目です。構文崩れや別ファイルの取り違えを防ぐため、該当行を read して edit で差分修正するか、変更対象ファイルが合っているか確認してください。]`,
+          );
         }
+      }
+      if (targetPath && process.env.PI_HARNESS_NO_SIBLINGS !== '1') {
+        cachedRepoFiles ??= listRepoFiles(ctx?.cwd || process.cwd());
+        const siblings = findSiblingFiles(targetPath, cachedRepoFiles, touchedFiles).filter(
+          f => !notifiedSiblings.has(f),
+        );
+        if (siblings.length > 0) {
+          siblings.forEach(f => notifiedSiblings.add(f));
+          hints.push(
+            '[HARNESS NOTE: 類似パスの未変更ファイルがあります（横展開の漏れがないか確認してください）:\n' +
+              siblings.map(f => `- ${f}`).join('\n') +
+              ']',
+          );
+        }
+      }
+      if (hints.length > 0) {
+        const rawWrite = extractText(event.content);
+        const joined = hints.join('\n\n');
+        return {
+          content: [{ type: 'text', text: rawWrite ? `${rawWrite}\n\n${joined}` : joined }],
+        };
       }
       return;
     }

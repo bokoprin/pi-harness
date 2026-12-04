@@ -3,6 +3,7 @@
 // and requests one continuation with blocking issues if requirements or tests are incomplete.
 
 import { execFileSync, spawn } from 'node:child_process';
+import { findSiblingFiles, listRepoFiles } from './pi-harness.ts';
 
 const MAX_REVIEWS = 2;
 const MAX_DIFF_CHARS = 16_000;
@@ -11,7 +12,7 @@ const VERIFY_CMD_RE = /(?:^|&&|\|\||;|\n)\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:timeout\s
 
 const REVIEW_SYSTEM_PROMPT = `You are an independent code reviewer inspecting changes in a fresh context.
 Evaluate the implementation against the original user request, the git diff, and the verification output.
-Only report real blocking defects (missing requirements, unimplemented behavior, failing or missing tests, broken builds, unintended destructive edits). Do NOT fail for minor style preferences.
+Only report real blocking defects (missing requirements, unimplemented behavior, missing parallel updates in related modules/packages, failing or missing tests, broken builds, unintended destructive edits). Do NOT fail for minor style preferences.
 Respond with JSON only (no markdown prose outside JSON):
 {"verdict":"pass"|"fail","blocking_issues":["..."],"non_blocking_issues":["..."]}`;
 
@@ -162,6 +163,37 @@ async function defaultReviewRunner(prompt: string, ctx: any): Promise<string | n
   });
 }
 
+function extractStatusPaths(status: string): string[] {
+  const paths: string[] = [];
+  for (const line of status.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = trimmed.match(/^(?:[MARCDU?!]{1,2})\s+(.+)$/);
+    const raw = (m ? m[1] : trimmed).split(' -> ').pop()?.trim() ?? '';
+    if (raw) paths.push(raw.replace(/^"|"$/g, ''));
+  }
+  return paths;
+}
+
+export function collectRelatedUnchangedFiles(
+  cwd: string,
+  status: string,
+  touchedFiles: Set<string>,
+  allFiles?: string[],
+): string[] {
+  const repoFiles = allFiles ?? listRepoFiles(cwd);
+  if (repoFiles.length === 0) return [];
+  const changed = new Set<string>([...touchedFiles, ...extractStatusPaths(status)]);
+  const related = new Set<string>();
+  for (const p of changed) {
+    for (const sib of findSiblingFiles(p, repoFiles, changed, 5)) {
+      related.add(sib);
+      if (related.size >= 10) return [...related];
+    }
+  }
+  return [...related];
+}
+
 export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, getGit = collectGitContext) {
   return function reviewerExtension(pi: any) {
     let originalPrompt = '';
@@ -209,12 +241,17 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
         return;
       }
 
+      const relatedUnchanged = collectRelatedUnchangedFiles(cwd, git.status, touchedFiles);
+
       const reviewInput = [
         '# Original User Request',
         originalPrompt,
         '',
         '# Changed Files',
         git.status || [...touchedFiles].join('\n') || '(unknown)',
+        ...(relatedUnchanged.length
+          ? ['', '# Potentially Related Unchanged Files', relatedUnchanged.join('\n')]
+          : []),
         '',
         '# Git Diff (truncated)',
         git.diff || '(no git diff available)',
