@@ -4,7 +4,15 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import harness, { buildRepoOverview, commandKey, findSiblingFiles } from '../extensions/pi-harness.ts';
+import harness, {
+  buildRepoOverview,
+  commandKey,
+  extractTimeoutSeconds,
+  findSiblingFiles,
+  isFileEditBash,
+  isPassingTestOutput,
+  isVerifyCommand,
+} from '../extensions/pi-harness.ts';
 
 function fixture() {
   const handlers = new Map();
@@ -56,6 +64,21 @@ test('末尾パイプ違いでも同一コマンドの同一失敗が3回続く�
   assert.doesNotMatch(textOf(after), /HARNESS WARNING/);
 });
 
+test('python3 -m pytest や | tee はファイル編集と誤判定せず停滞警告を出す', async () => {
+  assert.equal(isFileEditBash('python3 -m pytest -q'), false);
+  assert.equal(isFileEditBash('python3 -m unittest'), false);
+  assert.equal(isFileEditBash('cargo test 2>&1 | tee /tmp/out.log'), false);
+  assert.equal(isFileEditBash("python3 - <<'EOF'\nprint(1)\nEOF"), true);
+  assert.equal(isFileEditBash('echo hi | tee out.txt'), true);
+
+  const { result } = fixture();
+  const fail = 'FAILED tests/a.py::test_x - assert 1 == 2';
+  await result('python3 -m pytest -q', fail);
+  await result('python3 -m pytest -q', fail);
+  const third = await result('python3 -m pytest -q', fail);
+  assert.match(textOf(third), /HARNESS WARNING/);
+});
+
 test('600秒タイムアウトには切り分けのヒントを付ける', async () => {
   const { result } = fixture();
   const out = await result('cargo test', 'Command timed out after 600 seconds', true);
@@ -72,6 +95,13 @@ test('grep・awk・cat などの閲覧コマンドは失敗文字列を表示し
     const out = await result(command, 'test result: FAILED. 3 passed; 3 failed\nerror[E0308]: x');
     assert.ok(!out || out.isError !== true, command);
   }
+});
+
+test('クォート内のパイプやコマンド名で検証コマンドやtimeoutを誤判定しない', () => {
+  assert.equal(isVerifyCommand('grep "foo | cargo test" /tmp/log.txt'), false);
+  assert.equal(isVerifyCommand('echo "a && npm test"'), false);
+  assert.equal(extractTimeoutSeconds('timeout 5 curl http://example.com && cargo test'), null);
+  assert.equal(extractTimeoutSeconds('cd /app && timeout 120 cargo test'), 120);
 });
 
 test('リダイレクトや終了コード表示が違っても同じ cargo test の同一失敗を停滞とみなす', async () => {
@@ -102,6 +132,20 @@ test('Node・Python・pytest・終了コード表示の失敗も検知し、成�
     ['python3 -m unittest', 'Ran 4 tests in 0.000s\n\nOK'],
     ['cargo test > /tmp/t.txt 2>&1; echo exit=$?', 'exit=0'],
   ]) assert.equal(await result(command, text), undefined, command);
+});
+
+test('他言語テストでも成功出力内の異常系ログ（Error:/not found）で誤検知しない', async () => {
+  const { result } = fixture();
+  const passingCases = [
+    ['npm test', 'Error: invalid token (expected)\nℹ tests 4\nℹ pass 4\nℹ fail 0'],
+    ['pytest -q', 'tests/test_api.py: resource not found\n========== 5 passed in 0.2s =========='],
+    ['python3 -m unittest', 'Exception: expected error\nRan 3 tests in 0.01s\n\nOK'],
+    ['go test ./...', 'Error: mock not found\nok  \tgithub.com/example/pkg\t0.12s'],
+  ];
+  for (const [command, text] of passingCases) {
+    assert.equal(isPassingTestOutput(text), true, command);
+    assert.equal(await result(command, text), undefined, command);
+  }
 });
 
 test('write/edit で -1 や空の不正パスをブロックする', async () => {
@@ -189,7 +233,6 @@ test('timeout 指定コマンドがパイプ越しにサイレント打ち切り
   assert.equal(await runBash('timeout 580 cargo test word::', 'test result: ok. 5 passed; 0 failed', 580_000), undefined);
 });
 
-
 test('buildRepoOverview は深さ2階層のファイル集計とワークスペース情報を返す', t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-ov-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -263,7 +306,7 @@ test('before_agent_start は初回のみ目次を注入し、edit 時に類似�
   }, ctx);
   assert.match(textOf(edit1), /adapters\/aws-lambda\/src\/handler\.ts/);
 
-  // 2回目の編集では同じ類似ファイルを重複通知しない
+  // 同一タスク内の2回目の編集では同じ類似ファイルを重複通知しない
   const edit2 = await handlers.get('tool_result')({
     toolName: 'edit',
     input: { path: 'src/adapter/aws-lambda/handler.ts' },

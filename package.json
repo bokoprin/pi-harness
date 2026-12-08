@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "Generic safety and failure-detection harness extension for Pi coding agent",
   "type": "module",
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },

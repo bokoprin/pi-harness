@@ -1,20 +1,37 @@
 // Generic RemoteLLM harness extension for Pi:
 // 1) Stall-only loop brake (only triggers when the same command keeps producing the same outcome)
-// 2) Hidden error detection when bash exits 0 (e.g. `cargo test | tail`): the result is flagged isError
+// 2) Hidden error & silent timeout detection when bash exits 0 (e.g. `cargo test | tail`): flagged isError
 // 3) Output trimming for huge logs to protect the context window
 // 4) Lightweight repo overview on first prompt + sibling file hints on write/edit
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  extractText,
+  extractTimeoutSeconds,
+  findSiblingFiles,
+  isVerifyCommand,
+  listRepoFiles,
+  normalizeRelPath,
+  type BeforeAgentStartEvent,
+  type PiApi,
+  type PiContext,
+  type ToolCallEvent,
+  type ToolResultEvent,
+} from '../lib/shared.ts';
+
+export { extractTimeoutSeconds, findSiblingFiles, isVerifyCommand, listRepoFiles };
 
 const MAX_OUTPUT_CHARS = 12_000;
-const ERROR_LINE_RE = new RegExp([
+const PASS_SUMMARY_TAIL_CHARS = 4_000;
+
+const STRONG_ERROR_LINE_RE = new RegExp([
   String.raw`\btest result: FAILED\b`,
   String.raw`^\s*ℹ fail [1-9]\d*\b`,
   String.raw`^\s*# fail [1-9]\d*\b`,
   String.raw`✖ failing tests`,
   String.raw`^(?:FAIL|ERROR): \S+ \(`,
+  String.raw`^FAIL\t\S+`,
   String.raw`^FAILED(?: \(|\s+\S+::)`,
   String.raw`^=+ .*\b[1-9]\d* (?:failed|error)`,
   String.raw`\bTests:\s+.*\b[1-9]\d* failed\b`,
@@ -26,20 +43,20 @@ const ERROR_LINE_RE = new RegExp([
   String.raw`:\s*command not found\b`,
   String.raw`\bCommand timed out\b`,
   String.raw`\btimed out after\b`,
-  String.raw`(?:^|\s)error(?:\[E\d+\])?:`,
-  String.raw`\b(?:FATAL EXCEPTION|Unhandled Exception|INSTALL_FAILED|Permission denied|Command failed)\b`,
-  String.raw`(?:^|\s)(?:Error:|Exception:|Failure \[|does not exist|No such file or directory|cannot find|not found|Segmentation fault)`,
+  String.raw`(?:^|\s)error\[E\d+\]:`,
+  String.raw`\b(?:FATAL EXCEPTION|Unhandled Exception|INSTALL_FAILED|Permission denied|Command failed|Segmentation fault)\b`,
 ].join('|'), 'i');
+
+const WEAK_ERROR_LINE_RE = new RegExp([
+  String.raw`(?:^|\s)error:`,
+  String.raw`(?:^|\s)(?:Error:|Exception:|Failure \[|does not exist|No such file or directory|cannot find|not found)`,
+].join('|'), 'i');
+
 const DISPLAY_PIPE_RE = /\s*\|\s*(?:tail|head|grep|rg|sed|awk|tee|cat|wc)\b[^|]*$/;
 const REDIRECT_RE = /\s*(?:\d?>>?\s*\S+|2>&1)/g;
 const ECHO_TAIL_RE = /\s*;\s*echo\b.*$/;
-const SIMPLE_VERIFY = new Set([
-  'cargo', 'rustc', 'npm', 'npx', 'pnpm', 'yarn', 'pytest', 'gradle', 'gradlew',
-  'mvn', 'make', 'cmake', 'ctest', 'dotnet', 'adb', 'tsc', 'vitest', 'jest',
-]);
-const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/;
-const WRAPPER_RE = /^(?:timeout(?:\s+-[a-zA-Z]\s+\S+|\s+--\S+)*\s+\d+\S*|time|env|sudo)\s+/;
-const FILE_EDIT_RE = /\b(?:sed\s+-i|python[23]?\s+-|cat\s+>|tee\s+)/;
+const FILE_EDIT_STRONG_RE = /\b(?:sed\s+-i|python[23]?\s+-(?:\s|$|<<)|cat\s+>)/;
+const TEE_RE = /\btee\s+/;
 
 export function commandKey(command: string): string {
   let key = command.replace(/\s+/g, ' ').trim();
@@ -48,88 +65,48 @@ export function commandKey(command: string): string {
   return key.replace(/\s+/g, ' ').trim().slice(0, 180);
 }
 
-function segmentIsVerify(segment: string): boolean {
-  let rest = segment.trim().replace(/^\(+\s*/, '');
-  for (let i = 0; i < 12; i++) {
-    const before = rest;
-    rest = rest.replace(ENV_ASSIGN_RE, '').replace(WRAPPER_RE, '');
-    if (rest === before) break;
-  }
-  const m = rest.match(/^("[^"]*"|'[^']*'|\S+)\s*(.*)$/s);
-  if (!m) return false;
-  const first = m[1].replace(/^["']|["']$/g, '');
-  const args = m[2] ?? '';
-  const base = (first.split(/[\\/]/).pop() ?? '').replace(/\.exe$/i, '');
-  if (SIMPLE_VERIFY.has(base)) return true;
-  if (base === 'go') return /^(?:test|build|vet)\b/.test(args);
-  if (base === 'node') return /(?:^|\s)--test\b/.test(args);
-  if (/^python[23]?$/.test(base)) return /-m\s+(?:unittest|pytest)\b/.test(args);
+function matchesPassingSummary(raw: string): boolean {
+  const tail = raw.length > PASS_SUMMARY_TAIL_CHARS ? raw.slice(-PASS_SUMMARY_TAIL_CHARS) : raw;
+  if (/\btest result: ok\.\s*\d+\s+passed;\s*0\s+failed\b/i.test(tail)) return true;
+  if (/^\s*(?:ℹ|#)\s*fail\s+0\b/m.test(tail) && /^\s*(?:ℹ|#)\s*(?:pass|tests)\s+\d+\b/m.test(tail)) return true;
+  if (/^Ran \d+ tests? in [\d.]+s\b/m.test(tail) && /^OK(?:\s|\(|$)/m.test(tail)) return true;
+  if (/^=+ .*\b\d+ passed\b.*=+$/im.test(tail) && !/^=+ .*\b\d+ (?:failed|error)/im.test(tail)) return true;
+  if (/^ok\s+\S+\s+[\d.]+s\b/m.test(tail)) return true;
+  if (/\bTests:\s+(?:.*\b0 failed\b|\d+ passed,\s*\d+ total)\b/i.test(tail)) return true;
   return false;
 }
 
-export function isVerifyCommand(command: string): boolean {
-  return command.split(/&&|\|\||;|\n|\|/).some(segmentIsVerify);
+function scanOutput(raw: string): { passing: boolean; errorHits: string[] } {
+  if (!raw) return { passing: false, errorHits: [] };
+  const strongHits: string[] = [];
+  const allHits: string[] = [];
+  let hasStrong = false;
+
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (STRONG_ERROR_LINE_RE.test(line)) {
+      hasStrong = true;
+      const trimmed = line.trim().slice(0, 220);
+      if (strongHits.length < 5) strongHits.push(trimmed);
+      if (allHits.length < 5) allHits.push(trimmed);
+      if (strongHits.length >= 5 && allHits.length >= 5) break;
+    } else if (allHits.length < 5 && WEAK_ERROR_LINE_RE.test(line)) {
+      allHits.push(line.trim().slice(0, 220));
+    }
+  }
+
+  const passing = !hasStrong && matchesPassingSummary(raw);
+  return { passing, errorHits: passing ? strongHits : allHits };
 }
 
 export function isPassingTestOutput(raw: string): boolean {
-  return /\btest result: ok\.\s*\d+\s+passed;\s*0\s+failed\b/i.test(raw)
-    && !/\btest result: FAILED\b|\bcould not compile\b|\bpanicked at\b|error\[E\d+\]:/i.test(raw);
-}
-
-export function extractTimeoutSeconds(command: string): number | null {
-  const m = command.match(/\btimeout(?:\s+-[a-zA-Z]\s+\S+|\s+--\S+)*\s+(\d+)([sm])?\b/);
-  if (!m) return null;
-  const n = Number.parseInt(m[1], 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return m[2] === 'm' ? n * 60 : n;
+  return scanOutput(raw).passing;
 }
 
 export function isFileEditBash(command: string): boolean {
-  return FILE_EDIT_RE.test(command);
-}
-
-function extractText(content: Array<{ type: string; text?: string }> | undefined): string {
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter(part => part.type === 'text' && typeof part.text === 'string')
-    .map(part => part.text as string)
-    .join('\n');
-}
-
-function extractErrorLines(text: string): string[] {
-  const hits: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (ERROR_LINE_RE.test(line)) {
-      hits.push(line.trim().slice(0, 220));
-      if (hits.length >= 5) break;
-    }
-  }
-  return hits;
-}
-
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|fixtures?)\/|(?:\.(?:test|spec)\.[^/]+)$/i;
-const GENERIC_BASENAMES = new Set([
-  'index.ts', 'index.tsx', 'index.js', 'index.mjs', 'index.cjs',
-  'mod.rs', 'lib.rs', 'main.rs', 'types.ts', 'utils.ts', 'constants.ts',
-  'package.json', 'cargo.toml', 'readme.md', 'tsconfig.json',
-]);
-
-function normalizeRelPath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
-}
-
-export function listRepoFiles(cwd: string): string[] {
-  try {
-    const out = execFileSync('git', ['ls-files'], {
-      cwd,
-      encoding: 'utf8',
-      timeout: 3000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  } catch {
-    return [];
-  }
+  if (FILE_EDIT_STRONG_RE.test(command)) return true;
+  return TEE_RE.test(command) && !isVerifyCommand(command);
 }
 
 export function buildRepoOverview(cwd: string, files?: string[]): string {
@@ -189,47 +166,7 @@ export function buildRepoOverview(cwd: string, files?: string[]): string {
   ].join('\n');
 }
 
-export function findSiblingFiles(
-  targetPath: string,
-  allFiles: string[],
-  alreadyTouched: Set<string>,
-  limit = 8,
-): string[] {
-  const normTarget = normalizeRelPath(targetPath);
-  if (!normTarget || TEST_FILE_RE.test(normTarget)) return [];
-
-  const parts = normTarget.split('/');
-  const base = parts[parts.length - 1] ?? '';
-  if (!base) return [];
-  const parent = parts.length >= 2 ? parts[parts.length - 2] : '';
-  const grandParent = parts.length >= 3 ? parts[parts.length - 3] : '';
-  const isGeneric = GENERIC_BASENAMES.has(base.toLowerCase());
-  if (isGeneric && !parent) return [];
-
-  const touchedNorm = new Set([...alreadyTouched].map(normalizeRelPath));
-  const scored: Array<{ file: string; score: number }> = [];
-
-  for (const raw of allFiles) {
-    const f = normalizeRelPath(raw);
-    if (!f || f === normTarget || touchedNorm.has(f) || TEST_FILE_RE.test(f)) continue;
-    const fParts = f.split('/');
-    const fBase = fParts[fParts.length - 1] ?? '';
-    if (fBase !== base) continue;
-
-    const fDirs = fParts.slice(0, -1);
-    const matchesParent = parent && fDirs.includes(parent);
-    const matchesGrand = grandParent && fDirs.includes(grandParent);
-    if (isGeneric && !matchesParent) continue;
-
-    const score = (matchesParent ? 2 : 0) + (matchesGrand ? 1 : 0);
-    scored.push({ file: f, score });
-  }
-
-  scored.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
-  return scored.slice(0, limit).map(x => x.file);
-}
-
-export default function (pi: any) {
+export default function (pi: PiApi) {
   let lastCmd = '';
   let lastOutcomeSig = '';
   let stallCount = 0;
@@ -240,7 +177,16 @@ export default function (pi: any) {
   let sameErrCount = 0;
   let overviewInjected = false;
   let cachedRepoFiles: string[] | null = null;
+  let cachedRepoFileSet: Set<string> | null = null;
   const notifiedSiblings = new Set<string>();
+
+  const ensureRepoFiles = (cwd: string): string[] => {
+    if (!cachedRepoFiles) {
+      cachedRepoFiles = listRepoFiles(cwd);
+      cachedRepoFileSet = new Set(cachedRepoFiles.map(normalizeRelPath));
+    }
+    return cachedRepoFiles;
+  };
 
   const reset = () => {
     lastCmd = '';
@@ -248,12 +194,13 @@ export default function (pi: any) {
     stallCount = 0;
   };
 
-  pi.on('before_agent_start', async (event: any, ctx: any) => {
-    if (process.env.PI_HARNESS_NO_OVERVIEW === '1') return;
-    if (event?.messageType !== 'user' || overviewInjected) return;
+  pi.on('before_agent_start', async (event: BeforeAgentStartEvent, ctx?: PiContext) => {
+    if (event?.messageType !== 'user') return;
+    notifiedSiblings.clear();
+
+    if (process.env.PI_HARNESS_NO_OVERVIEW === '1' || overviewInjected) return;
     const cwd = ctx?.cwd || process.cwd();
-    cachedRepoFiles = listRepoFiles(cwd);
-    const overview = buildRepoOverview(cwd, cachedRepoFiles);
+    const overview = buildRepoOverview(cwd, ensureRepoFiles(cwd));
     if (!overview) return;
     overviewInjected = true;
     return {
@@ -274,7 +221,7 @@ export default function (pi: any) {
     sameErrCount = 0;
   });
 
-  pi.on('tool_call', async (event: any, ctx: any) => {
+  pi.on('tool_call', async (event: ToolCallEvent, ctx?: PiContext) => {
     if (event.toolName === 'write' || event.toolName === 'edit') {
       const targetPath = String(event.input?.path ?? '').trim();
       if (!targetPath || /^-?\d+$/.test(targetPath)) {
@@ -310,12 +257,21 @@ export default function (pi: any) {
     }
   });
 
-  pi.on('tool_result', async (event: any, ctx: any) => {
+  pi.on('tool_result', async (event: ToolResultEvent, ctx?: PiContext) => {
     if (event.toolName === 'write' || event.toolName === 'edit') {
       if (event.isError) return;
       reset();
       const targetPath = String(event.input?.path ?? '').trim();
-      if (targetPath) touchedFiles.add(targetPath);
+      if (targetPath) {
+        touchedFiles.add(targetPath);
+        if (event.toolName === 'write' && cachedRepoFiles && cachedRepoFileSet) {
+          const norm = normalizeRelPath(targetPath);
+          if (norm && !cachedRepoFileSet.has(norm)) {
+            cachedRepoFileSet.add(norm);
+            cachedRepoFiles.push(norm);
+          }
+        }
+      }
 
       const hints: string[] = [];
       if (event.toolName === 'write' && targetPath) {
@@ -328,8 +284,7 @@ export default function (pi: any) {
         }
       }
       if (targetPath && process.env.PI_HARNESS_NO_SIBLINGS !== '1') {
-        cachedRepoFiles ??= listRepoFiles(ctx?.cwd || process.cwd());
-        const siblings = findSiblingFiles(targetPath, cachedRepoFiles, touchedFiles).filter(
+        const siblings = findSiblingFiles(targetPath, ensureRepoFiles(ctx?.cwd || process.cwd()), touchedFiles).filter(
           f => !notifiedSiblings.has(f),
         );
         if (siblings.length > 0) {
@@ -354,28 +309,29 @@ export default function (pi: any) {
     const raw = extractText(event.content);
     const command = String(event.input?.command ?? '');
     const editing = isFileEditBash(command);
+    const verify = isVerifyCommand(command);
     const cmdKey = commandKey(command);
     const startKey = String(event.toolCallId || cmdKey);
     const startedAt = callStarts.get(startKey);
     callStarts.delete(startKey);
     const elapsedSec = Number.isFinite(event.durationMs)
-      ? event.durationMs / 1000
+      ? (event.durationMs as number) / 1000
       : startedAt !== undefined
         ? (Date.now() - startedAt) / 1000
         : null;
     const timeoutSec = extractTimeoutSeconds(command);
+    const { passing, errorHits } = scanOutput(raw);
     const silentTimeout =
       !event.isError &&
-      isVerifyCommand(command) &&
+      verify &&
       timeoutSec !== null &&
       timeoutSec >= 5 &&
       elapsedSec !== null &&
       elapsedSec >= timeoutSec - 2 &&
-      !isPassingTestOutput(raw);
+      !passing;
 
-    const errorHits = raw ? extractErrorLines(raw) : [];
     const effectiveError = Boolean(event.isError) || errorHits.length > 0 || silentTimeout;
-    const hiddenFailure = !event.isError && errorHits.length > 0 && isVerifyCommand(command) && !isPassingTestOutput(raw);
+    const hiddenFailure = !event.isError && errorHits.length > 0 && verify && !passing;
 
     if (editing) {
       reset();
@@ -427,7 +383,7 @@ export default function (pi: any) {
       );
     }
 
-    if (isVerifyCommand(command)) {
+    if (verify) {
       if (!effectiveError) {
         lastErrKey = '';
         sameErrCount = 0;

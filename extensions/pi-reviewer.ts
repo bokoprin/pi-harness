@@ -1,14 +1,38 @@
 // Independent pre-completion reviewer extension for Pi:
 // Runs a fresh-context review before settling when substantial changes were made,
-// and requests one continuation with blocking issues if requirements or tests are incomplete.
+// and requests continuation with blocking issues if requirements or tests are incomplete.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { findSiblingFiles, listRepoFiles } from './pi-harness.ts';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  extractText,
+  findSiblingFiles,
+  isVerifyCommand,
+  listRepoFiles,
+  type AgentBeforeSettleEvent,
+  type BeforeAgentStartEvent,
+  type PiApi,
+  type PiContext,
+  type ToolResultEvent,
+} from '../lib/shared.ts';
 
 const MAX_REVIEWS = 2;
 const MAX_DIFF_CHARS = 16_000;
+const MAX_UNTRACKED_FILES = 20;
+const MAX_UNTRACKED_TOTAL_CHARS = 4_000;
+const MAX_UNTRACKED_FILE_BYTES = 32 * 1024;
 const REVIEW_TIMEOUT_MS = 75_000;
-const VERIFY_CMD_RE = /(?:^|&&|\|\||;|\n)\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:timeout\s+\S+\s+|time\s+|env\s+)?(?:\S*[\\/])?(?:cargo|rustc|npm|npx|pnpm|yarn|pytest|gradle|gradlew|mvn|make|cmake|ctest|dotnet|go|node|python[23]?)\b/i;
+const LOCKFILE_NAMES = new Set([
+  'Cargo.lock',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lockb',
+  'poetry.lock',
+  'uv.lock',
+]);
+const LOCKFILE_EXCLUDES = [...LOCKFILE_NAMES].map(name => `:!${name}`);
 
 const REVIEW_SYSTEM_PROMPT = `You are an independent code reviewer inspecting changes in a fresh context.
 Evaluate the implementation against the original user request, the git diff, and the verification output.
@@ -22,23 +46,83 @@ export interface ReviewVerdict {
   non_blocking_issues: string[];
 }
 
-export function parseReviewVerdict(raw: string): ReviewVerdict | null {
-  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  const match = cleaned.match(/\{[\s\S]*\}/);
-  if (!match) return null;
-  try {
-    const obj = JSON.parse(match[0]);
-    if (obj?.verdict !== 'pass' && obj?.verdict !== 'fail') return null;
-    const toList = (v: unknown) =>
-      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8) : [];
-    return {
-      verdict: obj.verdict,
-      blocking_issues: toList(obj.blocking_issues),
-      non_blocking_issues: toList(obj.non_blocking_issues),
-    };
-  } catch {
-    return null;
+function validateVerdictObject(obj: unknown): ReviewVerdict | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const rec = obj as Record<string, unknown>;
+  if (rec.verdict !== 'pass' && rec.verdict !== 'fail') return null;
+  const toList = (v: unknown) =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8) : [];
+  return {
+    verdict: rec.verdict,
+    blocking_issues: toList(rec.blocking_issues),
+    non_blocking_issues: toList(rec.non_blocking_issues),
+  };
+}
+
+function extractBalancedJsonObjects(text: string): string[] {
+  const results: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start >= 0) {
+          results.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
   }
+  return results;
+}
+
+export function parseReviewVerdict(raw: string): ReviewVerdict | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  try {
+    const direct = validateVerdictObject(JSON.parse(trimmed));
+    if (direct) return direct;
+  } catch {}
+
+  const fenced = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fenced.length - 1; i >= 0; i--) {
+    try {
+      const parsed = validateVerdictObject(JSON.parse(fenced[i][1].trim()));
+      if (parsed) return parsed;
+    } catch {}
+  }
+
+  const candidates = extractBalancedJsonObjects(trimmed);
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = validateVerdictObject(JSON.parse(candidates[i]));
+      if (parsed) return parsed;
+    } catch {}
+  }
+  return null;
 }
 
 export function shouldTriggerReview(stats: {
@@ -73,46 +157,194 @@ export function getHeadCommit(cwd: string): string {
   }
 }
 
+function collectUntrackedPreview(cwd: string, untrackedPaths: string[]): { diff: string; lines: number } {
+  if (untrackedPaths.length === 0) return { diff: '', lines: 0 };
+
+  const chunks: string[] = [];
+  let usedChars = 0;
+  let totalLines = 0;
+  let scanned = 0;
+
+  for (const rel of untrackedPaths) {
+    if (scanned >= MAX_UNTRACKED_FILES || usedChars >= MAX_UNTRACKED_TOTAL_CHARS) break;
+    const base = rel.split(/[\\/]/).pop() ?? '';
+    if (LOCKFILE_NAMES.has(base)) continue;
+    const abs = join(cwd, rel);
+    let st;
+    try {
+      st = statSync(abs);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.size > MAX_UNTRACKED_FILE_BYTES) continue;
+    scanned++;
+    let buf: Buffer;
+    try {
+      buf = readFileSync(abs);
+    } catch {
+      continue;
+    }
+    if (buf.includes(0)) continue;
+    const text = buf.toString('utf8');
+    const fileLines = text ? text.split(/\r?\n/) : [];
+    totalLines += fileLines.length;
+
+    const header = `diff --git a/${rel} b/${rel}\nnew file\n--- /dev/null\n+++ b/${rel}\n`;
+    const body = fileLines.map(l => `+${l}`).join('\n');
+    const remaining = MAX_UNTRACKED_TOTAL_CHARS - usedChars;
+    const section = `${header}${body}`.slice(0, remaining);
+    chunks.push(section);
+    usedChars += section.length;
+  }
+
+  return { diff: chunks.join('\n\n'), lines: totalLines };
+}
+
 export function collectGitContext(cwd: string, startCommit = '') {
   try {
-    let status = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
-    let numstat = execFileSync('git', ['diff', '--numstat'], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
-    let diff = execFileSync('git', ['diff'], { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
-    let changedFiles = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
-    let changedLines = sumNumstat(numstat);
-    if ((changedFiles === 0 || !diff.trim()) && startCommit) {
+    let status = execFileSync('git', ['status', '--porcelain', '-u'], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 4000,
+    }).trim();
+
+    const statusLines = status ? status.split(/\r?\n/).filter(Boolean) : [];
+    const untrackedPaths: string[] = [];
+    let hasTrackedChanges = false;
+    for (const line of statusLines) {
+      if (line.startsWith('?? ')) {
+        const rawPath = line.slice(3).trim().replace(/^"|"$/g, '');
+        if (rawPath) untrackedPaths.push(rawPath);
+      } else {
+        hasTrackedChanges = true;
+      }
+    }
+
+    // Fast path: clean working tree with no new commits
+    if (statusLines.length === 0) {
+      if (!startCommit) {
+        return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
+      }
+      const head = getHeadCommit(cwd);
+      if (!head || head === startCommit) {
+        return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
+      }
+      const pathArgs = ['--', '.', ...LOCKFILE_EXCLUDES];
+      const range = `${startCommit}..HEAD`;
+      const cStatus = execFileSync('git', ['diff', '--name-status', range, ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 4000,
+      }).trim();
+      if (!cStatus) {
+        return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
+      }
+      const cStat = execFileSync('git', ['diff', '--stat', range, ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 4000,
+      }).trim();
+      const cNumstat = execFileSync('git', ['diff', '--numstat', range, ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 4000,
+      }).trim();
+      const cDiff = execFileSync('git', ['diff', range, ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 1024 * 1024,
+      });
+      const formatted = cStat && cDiff.trim() ? `${cStat}\n\n${cDiff}` : cDiff;
+      return {
+        status: cStatus,
+        diff: formatted.slice(0, MAX_DIFF_CHARS),
+        changedFiles: cStatus.split(/\r?\n/).filter(Boolean).length,
+        changedLines: sumNumstat(cNumstat),
+      };
+    }
+
+    const pathArgs = ['--', '.', ...LOCKFILE_EXCLUDES];
+    let diff = '';
+    let changedLines = 0;
+
+    if (hasTrackedChanges) {
+      const head = getHeadCommit(cwd);
+      const diffTarget = head ? ['HEAD'] : [];
+      const stat = execFileSync('git', ['diff', ...diffTarget, '--stat', ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 4000,
+      }).trim();
+      const numstat = execFileSync('git', ['diff', ...diffTarget, '--numstat', ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 4000,
+      }).trim();
+      const trackedDiff = execFileSync('git', ['diff', ...diffTarget, ...pathArgs], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 1024 * 1024,
+      });
+      changedLines += sumNumstat(numstat);
+      diff = stat && trackedDiff.trim() ? `${stat}\n\n${trackedDiff}` : trackedDiff;
+    }
+
+    if (untrackedPaths.length > 0) {
+      const untracked = collectUntrackedPreview(cwd, untrackedPaths);
+      changedLines += untracked.lines;
+      if (untracked.diff) {
+        diff = diff.trim() ? `${diff}\n\n${untracked.diff}` : untracked.diff;
+      }
+    }
+
+    let changedFiles = statusLines.length;
+
+    if (!diff.trim() && startCommit) {
       const head = getHeadCommit(cwd);
       if (head && head !== startCommit) {
         const range = `${startCommit}..HEAD`;
-        const cStatus = execFileSync('git', ['diff', '--name-status', range], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
-        const cNumstat = execFileSync('git', ['diff', '--numstat', range], { cwd, encoding: 'utf8', timeout: 4000 }).trim();
-        const cDiff = execFileSync('git', ['diff', range], { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
+        const cStatus = execFileSync('git', ['diff', '--name-status', range, ...pathArgs], {
+          cwd,
+          encoding: 'utf8',
+          timeout: 4000,
+        }).trim();
         if (cStatus) {
+          const cStat = execFileSync('git', ['diff', '--stat', range, ...pathArgs], {
+            cwd,
+            encoding: 'utf8',
+            timeout: 4000,
+          }).trim();
+          const cNumstat = execFileSync('git', ['diff', '--numstat', range, ...pathArgs], {
+            cwd,
+            encoding: 'utf8',
+            timeout: 4000,
+          }).trim();
+          const cDiff = execFileSync('git', ['diff', range, ...pathArgs], {
+            cwd,
+            encoding: 'utf8',
+            timeout: 5000,
+            maxBuffer: 1024 * 1024,
+          });
           status = status ? `${status}\n${cStatus}` : cStatus;
           changedFiles = Math.max(changedFiles, cStatus.split(/\r?\n/).filter(Boolean).length);
           changedLines = Math.max(changedLines, sumNumstat(cNumstat));
-          diff = diff.trim() ? `${diff}\n${cDiff}` : cDiff;
+          diff = cStat && cDiff.trim() ? `${cStat}\n\n${cDiff}` : cDiff;
         }
       }
     }
+
     return { status, diff: diff.slice(0, MAX_DIFF_CHARS), changedFiles, changedLines };
   } catch {
     return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
   }
 }
 
-function extractText(content: Array<{ type: string; text?: string }> | undefined): string {
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter(part => part.type === 'text' && typeof part.text === 'string')
-    .map(part => part.text as string)
-    .join('\n');
-}
+export type ReviewRunner = (prompt: string, ctx?: PiContext) => Promise<string | null>;
 
-export type ReviewRunner = (prompt: string, ctx: any) => Promise<string | null>;
-
-async function defaultReviewRunner(prompt: string, ctx: any): Promise<string | null> {
-  const entry = process.argv[1];
+async function defaultReviewRunner(prompt: string, ctx?: PiContext): Promise<string | null> {
+  const entry = process.env.PI_REVIEWER_BIN || process.argv[1];
   if (!entry) return null;
   const provider = typeof ctx?.model?.provider === 'string' ? ctx.model.provider : '';
   const modelId = typeof ctx?.model?.id === 'string' ? ctx.model.id : '';
@@ -142,12 +374,19 @@ async function defaultReviewRunner(prompt: string, ctx: any): Promise<string | n
       if (settled) return;
       settled = true;
       child.kill('SIGTERM');
+      const forceKill = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, 3000);
+      forceKill.unref();
       resolve(null);
     }, REVIEW_TIMEOUT_MS);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       if (stdout.length < 2 * 1024 * 1024) stdout += chunk;
     });
+    child.stderr.resume();
     child.on('error', () => {
       if (settled) return;
       settled = true;
@@ -195,24 +434,24 @@ export function collectRelatedUnchangedFiles(
 }
 
 export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, getGit = collectGitContext) {
-  return function reviewerExtension(pi: any) {
+  return function reviewerExtension(pi: PiApi) {
     let originalPrompt = '';
     let startCommit = '';
     const touchedFiles = new Set<string>();
     let lastVerifySummary = '';
     let reviewCount = 0;
 
-    pi.on('before_agent_start', async (event: any, ctx: any) => {
+    pi.on('before_agent_start', async (event: BeforeAgentStartEvent, ctx?: PiContext) => {
       if (event?.messageType === 'user') {
         originalPrompt = String(event.prompt ?? '').slice(0, 3000);
-        startCommit = getHeadCommit(ctx?.cwd || process.cwd());
+        startCommit = process.env.PI_REVIEWER_DISABLE === '1' ? '' : getHeadCommit(ctx?.cwd || process.cwd());
         touchedFiles.clear();
         lastVerifySummary = '';
         reviewCount = 0;
       }
     });
 
-    pi.on('tool_result', async (event: any) => {
+    pi.on('tool_result', async (event: ToolResultEvent) => {
       if ((event.toolName === 'write' || event.toolName === 'edit') && !event.isError) {
         const p = String(event.input?.path ?? '').trim();
         if (p) touchedFiles.add(p);
@@ -220,13 +459,13 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
       }
       if (event.toolName === 'bash') {
         const cmd = String(event.input?.command ?? '');
-        if (VERIFY_CMD_RE.test(cmd)) {
+        if (isVerifyCommand(cmd)) {
           lastVerifySummary = extractText(event.content).slice(-1500);
         }
       }
     });
 
-    pi.on('agent_before_settle', async (event: any, ctx: any) => {
+    pi.on('agent_before_settle', async (event: AgentBeforeSettleEvent, ctx?: PiContext) => {
       if (process.env.PI_REVIEWER_DISABLE === '1') return;
       if (!originalPrompt || reviewCount >= MAX_REVIEWS) return;
 
