@@ -2,14 +2,16 @@
 // Runs a fresh-context review before settling when substantial changes were made,
 // and requests continuation with blocking issues if requirements or tests are incomplete.
 
-import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { captureBaseline, collectGitContext, type Baseline } from '../lib/changes.ts';
+export { collectGitContext, getHeadCommit } from '../lib/changes.ts';
 import {
   extractText,
   findSiblingFiles,
-  isVerifyCommand,
+  segmentIsVerify,
+  splitShellSegments,
   listRepoFiles,
+  workspacePath,
   type AgentBeforeSettleEvent,
   type BeforeAgentStartEvent,
   type PiApi,
@@ -18,21 +20,7 @@ import {
 } from '../lib/shared.ts';
 
 const MAX_REVIEWS = 2;
-const MAX_DIFF_CHARS = 16_000;
-const MAX_UNTRACKED_FILES = 20;
-const MAX_UNTRACKED_TOTAL_CHARS = 4_000;
-const MAX_UNTRACKED_FILE_BYTES = 32 * 1024;
 const REVIEW_TIMEOUT_MS = 75_000;
-const LOCKFILE_NAMES = new Set([
-  'Cargo.lock',
-  'package-lock.json',
-  'pnpm-lock.yaml',
-  'yarn.lock',
-  'bun.lockb',
-  'poetry.lock',
-  'uv.lock',
-]);
-const LOCKFILE_EXCLUDES = [...LOCKFILE_NAMES].map(name => `:!${name}`);
 
 const REVIEW_SYSTEM_PROMPT = `You are an independent code reviewer inspecting changes in a fresh context.
 Evaluate the implementation against the original user request, the git diff, and the verification output.
@@ -137,210 +125,6 @@ export function shouldTriggerReview(stats: {
   return stats.changedFiles >= 2 || stats.changedLines >= 30 || stats.touchedCount >= 2;
 }
 
-function sumNumstat(numstat: string): number {
-  let total = 0;
-  for (const line of numstat.split(/\r?\n/)) {
-    const [a, d] = line.split('\t');
-    const add = Number.parseInt(a, 10);
-    const del = Number.parseInt(d, 10);
-    if (Number.isFinite(add)) total += add;
-    if (Number.isFinite(del)) total += del;
-  }
-  return total;
-}
-
-export function getHeadCommit(cwd: string): string {
-  try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', timeout: 3000 }).trim();
-  } catch {
-    return '';
-  }
-}
-
-function collectUntrackedPreview(cwd: string, untrackedPaths: string[]): { diff: string; lines: number } {
-  if (untrackedPaths.length === 0) return { diff: '', lines: 0 };
-
-  const chunks: string[] = [];
-  let usedChars = 0;
-  let totalLines = 0;
-  let scanned = 0;
-
-  for (const rel of untrackedPaths) {
-    if (scanned >= MAX_UNTRACKED_FILES || usedChars >= MAX_UNTRACKED_TOTAL_CHARS) break;
-    const base = rel.split(/[\\/]/).pop() ?? '';
-    if (LOCKFILE_NAMES.has(base)) continue;
-    const abs = join(cwd, rel);
-    let st;
-    try {
-      st = statSync(abs);
-    } catch {
-      continue;
-    }
-    if (!st.isFile() || st.size > MAX_UNTRACKED_FILE_BYTES) continue;
-    scanned++;
-    let buf: Buffer;
-    try {
-      buf = readFileSync(abs);
-    } catch {
-      continue;
-    }
-    if (buf.includes(0)) continue;
-    const text = buf.toString('utf8');
-    const fileLines = text ? text.split(/\r?\n/) : [];
-    totalLines += fileLines.length;
-
-    const header = `diff --git a/${rel} b/${rel}\nnew file\n--- /dev/null\n+++ b/${rel}\n`;
-    const body = fileLines.map(l => `+${l}`).join('\n');
-    const remaining = MAX_UNTRACKED_TOTAL_CHARS - usedChars;
-    const section = `${header}${body}`.slice(0, remaining);
-    chunks.push(section);
-    usedChars += section.length;
-  }
-
-  return { diff: chunks.join('\n\n'), lines: totalLines };
-}
-
-export function collectGitContext(cwd: string, startCommit = '') {
-  try {
-    let status = execFileSync('git', ['status', '--porcelain', '-u'], {
-      cwd,
-      encoding: 'utf8',
-      timeout: 4000,
-    }).trim();
-
-    const statusLines = status ? status.split(/\r?\n/).filter(Boolean) : [];
-    const untrackedPaths: string[] = [];
-    let hasTrackedChanges = false;
-    for (const line of statusLines) {
-      if (line.startsWith('?? ')) {
-        const rawPath = line.slice(3).trim().replace(/^"|"$/g, '');
-        if (rawPath) untrackedPaths.push(rawPath);
-      } else {
-        hasTrackedChanges = true;
-      }
-    }
-
-    // Fast path: clean working tree with no new commits
-    if (statusLines.length === 0) {
-      if (!startCommit) {
-        return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
-      }
-      const head = getHeadCommit(cwd);
-      if (!head || head === startCommit) {
-        return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
-      }
-      const pathArgs = ['--', '.', ...LOCKFILE_EXCLUDES];
-      const range = `${startCommit}..HEAD`;
-      const cStatus = execFileSync('git', ['diff', '--name-status', range, ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 4000,
-      }).trim();
-      if (!cStatus) {
-        return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
-      }
-      const cStat = execFileSync('git', ['diff', '--stat', range, ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 4000,
-      }).trim();
-      const cNumstat = execFileSync('git', ['diff', '--numstat', range, ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 4000,
-      }).trim();
-      const cDiff = execFileSync('git', ['diff', range, ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 5000,
-        maxBuffer: 1024 * 1024,
-      });
-      const formatted = cStat && cDiff.trim() ? `${cStat}\n\n${cDiff}` : cDiff;
-      return {
-        status: cStatus,
-        diff: formatted.slice(0, MAX_DIFF_CHARS),
-        changedFiles: cStatus.split(/\r?\n/).filter(Boolean).length,
-        changedLines: sumNumstat(cNumstat),
-      };
-    }
-
-    const pathArgs = ['--', '.', ...LOCKFILE_EXCLUDES];
-    let diff = '';
-    let changedLines = 0;
-
-    if (hasTrackedChanges) {
-      const head = getHeadCommit(cwd);
-      const diffTarget = head ? ['HEAD'] : [];
-      const stat = execFileSync('git', ['diff', ...diffTarget, '--stat', ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 4000,
-      }).trim();
-      const numstat = execFileSync('git', ['diff', ...diffTarget, '--numstat', ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 4000,
-      }).trim();
-      const trackedDiff = execFileSync('git', ['diff', ...diffTarget, ...pathArgs], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 5000,
-        maxBuffer: 1024 * 1024,
-      });
-      changedLines += sumNumstat(numstat);
-      diff = stat && trackedDiff.trim() ? `${stat}\n\n${trackedDiff}` : trackedDiff;
-    }
-
-    if (untrackedPaths.length > 0) {
-      const untracked = collectUntrackedPreview(cwd, untrackedPaths);
-      changedLines += untracked.lines;
-      if (untracked.diff) {
-        diff = diff.trim() ? `${diff}\n\n${untracked.diff}` : untracked.diff;
-      }
-    }
-
-    let changedFiles = statusLines.length;
-
-    if (!diff.trim() && startCommit) {
-      const head = getHeadCommit(cwd);
-      if (head && head !== startCommit) {
-        const range = `${startCommit}..HEAD`;
-        const cStatus = execFileSync('git', ['diff', '--name-status', range, ...pathArgs], {
-          cwd,
-          encoding: 'utf8',
-          timeout: 4000,
-        }).trim();
-        if (cStatus) {
-          const cStat = execFileSync('git', ['diff', '--stat', range, ...pathArgs], {
-            cwd,
-            encoding: 'utf8',
-            timeout: 4000,
-          }).trim();
-          const cNumstat = execFileSync('git', ['diff', '--numstat', range, ...pathArgs], {
-            cwd,
-            encoding: 'utf8',
-            timeout: 4000,
-          }).trim();
-          const cDiff = execFileSync('git', ['diff', range, ...pathArgs], {
-            cwd,
-            encoding: 'utf8',
-            timeout: 5000,
-            maxBuffer: 1024 * 1024,
-          });
-          status = status ? `${status}\n${cStatus}` : cStatus;
-          changedFiles = Math.max(changedFiles, cStatus.split(/\r?\n/).filter(Boolean).length);
-          changedLines = Math.max(changedLines, sumNumstat(cNumstat));
-          diff = cStat && cDiff.trim() ? `${cStat}\n\n${cDiff}` : cDiff;
-        }
-      }
-    }
-
-    return { status, diff: diff.slice(0, MAX_DIFF_CHARS), changedFiles, changedLines };
-  } catch {
-    return { status: '', diff: '', changedFiles: 0, changedLines: 0 };
-  }
-}
-
 export type ReviewRunner = (prompt: string, ctx?: PiContext) => Promise<string | null>;
 
 async function defaultReviewRunner(prompt: string, ctx?: PiContext): Promise<string | null> {
@@ -422,7 +206,9 @@ export function collectRelatedUnchangedFiles(
 ): string[] {
   const repoFiles = allFiles ?? listRepoFiles(cwd);
   if (repoFiles.length === 0) return [];
-  const changed = new Set<string>([...touchedFiles, ...extractStatusPaths(status)]);
+  const changed = new Set(
+    [...touchedFiles, ...extractStatusPaths(status)].map(p => workspacePath(cwd, p)).filter(Boolean),
+  );
   const related = new Set<string>();
   for (const p of changed) {
     for (const sib of findSiblingFiles(p, repoFiles, changed, 5)) {
@@ -436,7 +222,11 @@ export function collectRelatedUnchangedFiles(
 export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, getGit = collectGitContext) {
   return function reviewerExtension(pi: PiApi) {
     let originalPrompt = '';
-    let startCommit = '';
+    let base: Baseline | undefined;
+    let generation = 0;
+    let verifiedAt = -1;
+    let reminded = false;
+    let expectChange = false;
     const touchedFiles = new Set<string>();
     let lastVerifySummary = '';
     let reviewCount = 0;
@@ -444,39 +234,80 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
     pi.on('before_agent_start', async (event: BeforeAgentStartEvent, ctx?: PiContext) => {
       if (event?.messageType === 'user') {
         originalPrompt = String(event.prompt ?? '').slice(0, 3000);
-        startCommit = process.env.PI_REVIEWER_DISABLE === '1' ? '' : getHeadCommit(ctx?.cwd || process.cwd());
+        expectChange = process.env.PI_EXPECT_CHANGE === '1';
+        reminded = false;
+        generation = 0;
+        verifiedAt = -1;
+        base =
+          (expectChange || process.env.PI_REVIEWER_DISABLE !== '1') && getGit === collectGitContext
+            ? captureBaseline(ctx?.cwd || process.cwd())
+            : undefined;
         touchedFiles.clear();
         lastVerifySummary = '';
         reviewCount = 0;
       }
     });
 
-    pi.on('tool_result', async (event: ToolResultEvent) => {
+    pi.on('tool_result', async (event: ToolResultEvent, ctx?: PiContext) => {
       if ((event.toolName === 'write' || event.toolName === 'edit') && !event.isError) {
-        const p = String(event.input?.path ?? '').trim();
+        generation++;
+        const p = workspacePath(ctx?.cwd || process.cwd(), String(event.input?.path ?? ''));
         if (p) touchedFiles.add(p);
         return;
       }
       if (event.toolName === 'bash') {
         const cmd = String(event.input?.command ?? '');
-        if (isVerifyCommand(cmd)) {
-          lastVerifySummary = extractText(event.content).slice(-1500);
+        for (const segment of splitShellSegments(cmd)) {
+          if (segmentIsVerify(segment)) {
+            verifiedAt = generation;
+            lastVerifySummary = (event.isError ? '[failed] ' : '') + extractText(event.content).slice(-1500);
+          } else if (
+            /^\s*(?:sed\s+-i|tee|mv|cp|rm|touch|patch|git\s+(?:apply|restore|checkout))\b|(?:^|[^>])>\s*[^&\s]/.test(
+              segment,
+            )
+          ) {
+            generation++;
+          }
         }
       }
     });
 
     pi.on('agent_before_settle', async (event: AgentBeforeSettleEvent, ctx?: PiContext) => {
-      if (process.env.PI_REVIEWER_DISABLE === '1') return;
+      const disabled = process.env.PI_REVIEWER_DISABLE === '1';
+      if (disabled && !expectChange) return;
       if (!originalPrompt || reviewCount >= MAX_REVIEWS) return;
 
       const cwd = ctx?.cwd || process.cwd();
-      const git = getGit(cwd, startCommit);
-      if (!shouldTriggerReview({
-        changedFiles: git.changedFiles,
-        changedLines: git.changedLines,
-        touchedCount: touchedFiles.size,
-        reviewCount,
-      })) {
+      const git =
+        !base && getGit === collectGitContext
+          ? { available: false, changedFiles: 0, changedLines: 0, status: '', diff: '' }
+          : getGit(cwd, base?.head, base);
+      const observed = git.available === false ? touchedFiles.size : git.changedFiles;
+      if (expectChange && !reminded && !observed && !event?.continue) {
+        reminded = true;
+        return {
+          entries: [
+            ...(event?.entries ?? []),
+            {
+              type: 'custom_message',
+              customType: 'harness-no-change',
+              display: true,
+              content:
+                '[HARNESS] 今回の変更を確認できませんでした。反映を確認し、変更不要または未完了ならその旨を報告してください。編集は必須ではありません。',
+            },
+          ],
+          continue: true,
+        };
+      }
+      if (disabled || !observed) return;
+      if (
+        !shouldTriggerReview({
+          changedFiles: git.changedFiles,
+          changedLines: git.changedLines,
+          touchedCount: git.available === false ? touchedFiles.size : Math.min(git.changedFiles, touchedFiles.size),
+          reviewCount,
+        })
+      ) {
         return;
       }
 
@@ -488,14 +319,15 @@ export function createReviewer(runReview: ReviewRunner = defaultReviewRunner, ge
         '',
         '# Changed Files',
         git.status || [...touchedFiles].join('\n') || '(unknown)',
-        ...(relatedUnchanged.length
-          ? ['', '# Potentially Related Unchanged Files', relatedUnchanged.join('\n')]
-          : []),
+        ...(relatedUnchanged.length ? ['', '# Potentially Related Unchanged Files', relatedUnchanged.join('\n')] : []),
         '',
         '# Git Diff (truncated)',
         git.diff || '(no git diff available)',
         '',
         '# Latest Verification Output',
+        ...(verifiedAt >= 0 && generation !== verifiedAt
+          ? ['[STALE] 最終編集後の検証は未確認です。以下は編集前の結果です。']
+          : []),
         lastVerifySummary || '(no verification command recorded)',
       ].join('\n');
 

@@ -13,6 +13,7 @@ import {
   isVerifyCommand,
   listRepoFiles,
   normalizeRelPath,
+  workspacePath,
   type BeforeAgentStartEvent,
   type PiApi,
   type PiContext,
@@ -25,32 +26,38 @@ export { extractTimeoutSeconds, findSiblingFiles, isVerifyCommand, listRepoFiles
 const MAX_OUTPUT_CHARS = 12_000;
 const PASS_SUMMARY_TAIL_CHARS = 4_000;
 
-const STRONG_ERROR_LINE_RE = new RegExp([
-  String.raw`\btest result: FAILED\b`,
-  String.raw`^\s*ℹ fail [1-9]\d*\b`,
-  String.raw`^\s*# fail [1-9]\d*\b`,
-  String.raw`✖ failing tests`,
-  String.raw`^(?:FAIL|ERROR): \S+ \(`,
-  String.raw`^FAIL\t\S+`,
-  String.raw`^FAILED(?: \(|\s+\S+::)`,
-  String.raw`^=+ .*\b[1-9]\d* (?:failed|error)`,
-  String.raw`\bTests:\s+.*\b[1-9]\d* failed\b`,
-  String.raw`\bnpm ERR!`,
-  String.raw`^\s*(?:exit|code|status|rc)\s*[=:]\s*[1-9]\d*\s*$`,
-  String.raw`\bcould not compile\b`,
-  String.raw`\bpanicked at\b`,
-  String.raw`thread '[^']+' panicked`,
-  String.raw`:\s*command not found\b`,
-  String.raw`\bCommand timed out\b`,
-  String.raw`\btimed out after\b`,
-  String.raw`(?:^|\s)error\[E\d+\]:`,
-  String.raw`\b(?:FATAL EXCEPTION|Unhandled Exception|INSTALL_FAILED|Permission denied|Command failed|Segmentation fault)\b`,
-].join('|'), 'i');
+const STRONG_ERROR_LINE_RE = new RegExp(
+  [
+    String.raw`\btest result: FAILED\b`,
+    String.raw`^\s*ℹ fail [1-9]\d*\b`,
+    String.raw`^\s*# fail [1-9]\d*\b`,
+    String.raw`✖ failing tests`,
+    String.raw`^(?:FAIL|ERROR): \S+ \(`,
+    String.raw`^FAIL\t\S+`,
+    String.raw`^FAILED(?: \(|\s+\S+::)`,
+    String.raw`^=+ .*\b[1-9]\d* (?:failed|error)`,
+    String.raw`\bTests:\s+.*\b[1-9]\d* failed\b`,
+    String.raw`\bnpm ERR!`,
+    String.raw`^\s*(?:exit|code|status|rc)\s*[=:]\s*[1-9]\d*\s*$`,
+    String.raw`\bcould not compile\b`,
+    String.raw`\bpanicked at\b`,
+    String.raw`thread '[^']+' panicked`,
+    String.raw`:\s*command not found\b`,
+    String.raw`\bCommand timed out\b`,
+    String.raw`\btimed out after\b`,
+    String.raw`(?:^|\s)error\[E\d+\]:`,
+    String.raw`\b(?:FATAL EXCEPTION|Unhandled Exception|INSTALL_FAILED|Permission denied|Command failed|Segmentation fault)\b`,
+  ].join('|'),
+  'i',
+);
 
-const WEAK_ERROR_LINE_RE = new RegExp([
-  String.raw`(?:^|\s)error:`,
-  String.raw`(?:^|\s)(?:Error:|Exception:|Failure \[|does not exist|No such file or directory|cannot find|not found)`,
-].join('|'), 'i');
+const WEAK_ERROR_LINE_RE = new RegExp(
+  [
+    String.raw`(?:^|\s)error:`,
+    String.raw`(?:^|\s)(?:Error:|Exception:|Failure \[|does not exist|No such file or directory|cannot find|not found)`,
+  ].join('|'),
+  'i',
+);
 
 const DISPLAY_PIPE_RE = /\s*\|\s*(?:tail|head|grep|rg|sed|awk|tee|cat|wc)\b[^|]*$/;
 const REDIRECT_RE = /\s*(?:\d?>>?\s*\S+|2>&1)/g;
@@ -136,7 +143,12 @@ export function buildRepoOverview(cwd: string, files?: string[]): string {
       const cargo = readFileSync(cargoPath, 'utf8');
       const idx = cargo.indexOf('[workspace]');
       if (idx >= 0) {
-        const snippet = cargo.slice(idx).split(/\r?\n/).slice(0, 8).map(l => l.trimEnd()).filter(Boolean);
+        const snippet = cargo
+          .slice(idx)
+          .split(/\r?\n/)
+          .slice(0, 8)
+          .map(l => l.trimEnd())
+          .filter(Boolean);
         if (snippet.length) wsLines.push(`Cargo workspace: ${snippet.join(' | ')}`);
       }
     } catch {}
@@ -144,7 +156,11 @@ export function buildRepoOverview(cwd: string, files?: string[]): string {
   const pnpmWsPath = join(cwd, 'pnpm-workspace.yaml');
   if (existsSync(pnpmWsPath)) {
     try {
-      const snippet = readFileSync(pnpmWsPath, 'utf8').split(/\r?\n/).slice(0, 8).map(l => l.trim()).filter(Boolean);
+      const snippet = readFileSync(pnpmWsPath, 'utf8')
+        .split(/\r?\n/)
+        .slice(0, 8)
+        .map(l => l.trim())
+        .filter(Boolean);
       if (snippet.length) wsLines.push(`pnpm-workspace: ${snippet.join(' | ')}`);
     } catch {}
   }
@@ -170,6 +186,7 @@ export default function (pi: PiApi) {
   let lastCmd = '';
   let lastOutcomeSig = '';
   let stallCount = 0;
+  let readFailures = 0;
   const touchedFiles = new Set<string>();
   const writeCounts = new Map<string, number>();
   const callStarts = new Map<string, number>();
@@ -196,6 +213,7 @@ export default function (pi: PiApi) {
 
   pi.on('before_agent_start', async (event: BeforeAgentStartEvent, ctx?: PiContext) => {
     if (event?.messageType !== 'user') return;
+    readFailures = 0;
     notifiedSiblings.clear();
 
     if (process.env.PI_HARNESS_NO_OVERVIEW === '1' || overviewInjected) return;
@@ -250,7 +268,8 @@ export default function (pi: PiApi) {
       if (!allowed) {
         return {
           block: true,
-          reason: 'ユーザーが同一結果の反復を停止しました。ここまでの結果と詰まっている点をユーザーへ報告してください。',
+          reason:
+            'ユーザーが同一結果の反復を停止しました。ここまでの結果と詰まっている点をユーザーへ報告してください。',
         };
       }
       stallCount = 0;
@@ -258,10 +277,23 @@ export default function (pi: PiApi) {
   });
 
   pi.on('tool_result', async (event: ToolResultEvent, ctx?: PiContext) => {
+    if (event.toolName === 'read') {
+      readFailures = event.isError ? readFailures + 1 : 0;
+      if (readFailures !== 3 || process.env.PI_HARNESS_NO_READ_HINT === '1') return;
+      return {
+        content: [
+          ...(event.content ?? []),
+          {
+            type: 'text',
+            text: '[HARNESS HINT] read が3回連続で失敗しました。作業ディレクトリと実在するパスを確認してください。',
+          },
+        ],
+      };
+    }
     if (event.toolName === 'write' || event.toolName === 'edit') {
       if (event.isError) return;
       reset();
-      const targetPath = String(event.input?.path ?? '').trim();
+      const targetPath = workspacePath(ctx?.cwd || process.cwd(), String(event.input?.path ?? ''));
       if (targetPath) {
         touchedFiles.add(targetPath);
         if (event.toolName === 'write' && cachedRepoFiles && cachedRepoFileSet) {
@@ -367,8 +399,24 @@ export default function (pi: PiApi) {
 
     if (raw.length > MAX_OUTPUT_CHARS) {
       const head = raw.slice(0, 2500);
+      const middle = raw.slice(2500, -4500).split(/\r?\n/);
+      const snippets: string[] = [];
+      const found = new Set<string>();
+      // Unique strong diagnostics take precedence over weak matches. Keep a
+      // bounded amount of surrounding context even on nonzero exits.
+      for (const re of [STRONG_ERROR_LINE_RE, WEAK_ERROR_LINE_RE]) {
+        for (let i = 0; i < middle.length && snippets.length < 4; i++) {
+          const line = middle[i];
+          const key = line.trim().slice(0, 220);
+          if (!re.test(line) || found.has(key)) continue;
+          found.add(key);
+          snippets.push(
+            [middle[i - 1]?.slice(-90), line.slice(0, 300), middle[i + 1]?.slice(0, 120)].filter(Boolean).join('\n'),
+          );
+        }
+      }
       const tail = raw.slice(-4500);
-      body = `${head}\n\n... [HARNESS: 出力 ${raw.length} 文字をコンテキスト保護のため省略] ...\n\n${tail}`;
+      body = `${head}\n\n... [HARNESS: 出力 ${raw.length} 文字をコンテキスト保護のため省略] ...\n${snippets.join('\n...\n')}\n${tail}`;
     }
 
     if (effectiveError && /Command timed out after \d+ seconds/i.test(raw)) {
@@ -390,10 +438,11 @@ export default function (pi: PiApi) {
         writeCounts.clear();
       } else {
         const errLine =
-          errorHits[0] ||
-          raw.split(/\r?\n/).find(l => /error(?:\[E\d+\])?:|FAILED|panicked/i.test(l)) ||
-          '';
-        const errKey = errLine.replace(/:\d+(?::\d+)?/g, '').trim().slice(0, 160);
+          errorHits[0] || raw.split(/\r?\n/).find(l => /error(?:\[E\d+\])?:|FAILED|panicked/i.test(l)) || '';
+        const errKey = errLine
+          .replace(/:\d+(?::\d+)?/g, '')
+          .trim()
+          .slice(0, 160);
         if (errKey && errKey === lastErrKey) {
           sameErrCount++;
         } else {

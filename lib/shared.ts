@@ -1,3 +1,4 @@
+import { relative, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 export interface TextContentPart {
@@ -26,6 +27,7 @@ export interface ToolResultEvent {
 }
 
 export interface AgentBeforeSettleEvent {
+  continue?: boolean;
   entries?: Array<Record<string, unknown>>;
 }
 
@@ -45,16 +47,44 @@ export interface PiApi {
 }
 
 const SIMPLE_VERIFY = new Set([
-  'cargo', 'rustc', 'npm', 'npx', 'pnpm', 'yarn', 'pytest', 'gradle', 'gradlew',
-  'mvn', 'make', 'cmake', 'ctest', 'dotnet', 'adb', 'tsc', 'vitest', 'jest',
+  'cargo',
+  'rustc',
+  'npm',
+  'npx',
+  'pnpm',
+  'yarn',
+  'pytest',
+  'gradle',
+  'gradlew',
+  'mvn',
+  'make',
+  'cmake',
+  'ctest',
+  'dotnet',
+  'adb',
+  'tsc',
+  'vitest',
+  'jest',
 ]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/;
 const WRAPPER_RE = /^(?:timeout(?:\s+-[a-zA-Z]\s+\S+|\s+--\S+)*\s+\d+\S*|time|env|sudo)\s+/;
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|fixtures?)\/|(?:\.(?:test|spec)\.[^/]+)$/i;
 const GENERIC_BASENAMES = new Set([
-  'index.ts', 'index.tsx', 'index.js', 'index.mjs', 'index.cjs',
-  'mod.rs', 'lib.rs', 'main.rs', 'types.ts', 'utils.ts', 'constants.ts',
-  'package.json', 'cargo.toml', 'readme.md', 'tsconfig.json',
+  'index.ts',
+  'index.tsx',
+  'index.js',
+  'index.mjs',
+  'index.cjs',
+  'mod.rs',
+  'lib.rs',
+  'main.rs',
+  'types.ts',
+  'utils.ts',
+  'constants.ts',
+  'package.json',
+  'cargo.toml',
+  'readme.md',
+  'tsconfig.json',
 ]);
 
 export function splitShellSegments(command: string): string[] {
@@ -162,15 +192,23 @@ export function normalizeRelPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
+// Git ls-files returns paths relative to the invocation directory.
+export function workspacePath(cwd: string, path: string): string {
+  if (!path) return '';
+  const rel = relative(cwd, resolve(cwd, path.replace(/\\/g, '/'))).replace(/\\/g, '/');
+  return rel === '..' || rel.startsWith('../') || /^[A-Za-z]:/.test(rel) ? '' : rel;
+}
+
 export function listRepoFiles(cwd: string): string[] {
   try {
-    const out = execFileSync('git', ['ls-files'], {
+    const out = execFileSync('git', ['ls-files', '-z'], {
       cwd,
       encoding: 'utf8',
       timeout: 3000,
       maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    return out.split('\0').filter(Boolean);
   } catch {
     return [];
   }
