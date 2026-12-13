@@ -7,7 +7,9 @@
     "node": ">=22.6.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "benchmark": "node bench/run.mjs",
+    "benchmark:report": "node bench/report.mjs"
   },
   "pi": {
     "extensions": [
