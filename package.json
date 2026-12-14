@@ -14,7 +14,10 @@
   "pi": {
     "extensions": [
       "./extensions/pi-harness.ts",
-      "./extensions/pi-reviewer.ts"
+      "./extensions/pi-reviewer.ts",
+      "./extensions/read-line-numbers.ts",
+      "./extensions/output-guard.ts",
+      "./extensions/citation-check.ts"
     ]
   }
 }
